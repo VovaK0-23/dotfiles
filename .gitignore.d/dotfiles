@@ -1,0 +1,18 @@
+# Ignore rules for the vcsh dotfiles repo. Paths are relative to $HOME.
+
+# Machine-specific identifiers (Bluetooth address, VPN gateway)
+.config/qtile/private.py
+
+# Backups made before edits
+.config/qtile/*.pre-*
+.config/qtile/scripts/*.pre-*
+.config/alacritty/*.bak
+
+# Build output and caches
+.config/qtile/scripts/mic-peak
+.config/qtile/__pycache__/
+.config/qtile/.mypy_cache/
+.config/nvim/plugin/packer_compiled.lua
+
+# Neovim undo history holds the contents of edited files
+.config/nvim/undo/

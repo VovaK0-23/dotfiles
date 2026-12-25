@@ -1,4 +1,4 @@
-personal_ws-1.1 en 203 
+personal_ws-1.1 en 205 
 Alcotest
 Btn
 CSV
@@ -55,6 +55,7 @@ defun
 deps
 desc
 dev
+dimezis
 dir
 dns
 dnsimple
@@ -70,6 +71,7 @@ eprintf
 esModuleInterop
 eslint
 eval
+evolux
 exn
 faq
 fas
