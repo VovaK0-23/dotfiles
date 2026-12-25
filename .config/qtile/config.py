@@ -445,7 +445,9 @@ class AudioDevice(widget.TextBox):
     def open_mixer(self):
         for win in self.qtile.windows_map.values():
             if getattr(win, "group", None) and "pavucontrol" in (win.get_wm_class() or ()):
-                self.position_mixer(win)
+                # A second right click closes the mixer.
+                self.mixer_until = 0
+                win.kill()
                 return
         self.mixer_until = time.monotonic() + 10
         self.qtile.spawn("pavucontrol --tab=1")
