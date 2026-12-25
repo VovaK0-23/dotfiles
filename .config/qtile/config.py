@@ -43,15 +43,21 @@ from libqtile.utils import create_task
 from libqtile.utils import guess_terminal, send_notification
 
 try:
-    # Device and VPN identifiers live in an untracked private.py next to this file.
-    from private import ACCENTUM, NORDLAYER_GATEWAY
+    # Device, VPN and project identifiers live in an untracked private.py next to this file.
+    from private import ACCENTUM, NORDLAYER_GATEWAY, WORK_DIR
 except ImportError:
-    ACCENTUM = NORDLAYER_GATEWAY = ""
+    ACCENTUM = NORDLAYER_GATEWAY = WORK_DIR = ""
 
 mod = "mod4"
 terminal = guess_terminal()
 home = os.path.expanduser("~")
 scripts_path = home + "/.config/qtile/scripts/"
+
+def output_volume(qtile, step):
+    sink = qtile.widgets_map.get("audio_sink")
+    if sink:
+        create_task(sink.mute() if step is None else sink.adjust_volume(step))
+
 
 keys = [
     # A list of available commands that can be bound to keys can be found
@@ -94,9 +100,10 @@ keys = [
     Key([mod, "shift"], 'b', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -h")),
     Key([mod, "shift"], 'm', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -m")),
 
-    Key([], "XF86AudioRaiseVolume", lazy.spawn("amixer -q set Master 5%+")),
-    Key([], "XF86AudioLowerVolume", lazy.spawn("amixer -q set Master 5%-")),
-    Key([], "XF86AudioMute", lazy.spawn("amixer -q set Master toggle")),
+    # Use the bar widget's volume logic. amixer steps drift the stereo channels apart.
+    Key([], "XF86AudioRaiseVolume", lazy.function(lambda q: output_volume(q, 5))),
+    Key([], "XF86AudioLowerVolume", lazy.function(lambda q: output_volume(q, -5))),
+    Key([], "XF86AudioMute", lazy.function(lambda q: output_volume(q, None))),
 
     Key([mod], "Print", lazy.spawn("xfce4-screenshooter")),
     Key([], "Print", lazy.spawn("xfce4-screenshooter -r")),
@@ -109,7 +116,7 @@ group_labels = [
     "",
     "",
     "",
-    "",
+    "",
     "󰎄",
     "󰭹",
     "󰙯",
@@ -213,12 +220,24 @@ class Language(widget.TextBox):
     keymap = None  # (setxkbmap settings, compiled symbols) last seen in agreement
     check = None
     restored = 0.0
+    optional = "pl"  # middle click adds or removes it, so daily cycling stays short
 
     def __init__(self):
         super().__init__(text="us", name="layout", font="Noto Sans Bold",
                          fontsize=14, foreground=colors["normal"]["red"])
         self.add_callbacks({"Button1": lambda: self.cycle(1),
+                            "Button2": self.toggle_optional,
                             "Button3": lambda: self.cycle(-1)})
+
+    def toggle_optional(self):
+        _, _, layouts, _, options = self.settings()
+        names = [name for name in layouts.split(",") if name]
+        if self.optional in names:
+            names.remove(self.optional)
+        else:
+            names.append(self.optional)
+        subprocess.Popen(["setxkbmap", "-layout", ",".join(names), "-variant", "",
+                          "-option", "", "-option", options])
 
     def timer_setup(self):
         self.close_listener()
@@ -980,6 +999,31 @@ class NordLayer(BackgroundPoll):
                 self.force_update()
 
 
+class Compositor(BackgroundPoll):
+    """Show whether picom is running. Click to switch it on or off."""
+
+    def __init__(self):
+        super().__init__(name="compositor", font="SauceCodePro Nerd Font", fontsize=15,
+                         padding=6, markup=True, update_interval=5)
+        self.add_callbacks({"Button1": self.toggle})
+
+    @staticmethod
+    def running():
+        return any(p.info["name"] == "picom" for p in psutil.process_iter(["name"]))
+
+    async def apoll(self):
+        on = await asyncio.to_thread(self.running)
+        color = colors["normal"]["blue"] if on else colors["bright"]["black"]
+        return f'<span foreground="{color}">\uf042</span>'
+
+    def toggle(self):
+        if self.running():
+            subprocess.run(["pkill", "-x", "picom"])
+        else:
+            subprocess.Popen(["picom"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.timeout_add(0.5, self.force_update)
+
+
 def bar_menu(action):
     return {"Button1": lazy.spawn(["/usr/bin/python", scripts_path + "bar-menu.py", action])}
 
@@ -1024,6 +1068,7 @@ def init_widgets(right=True):
         widget.Sep(linewidth=1, padding=15),
         Language(),
         NordLayer(),
+        Compositor(),
         widget.Systray(),
         widget.Sep(linewidth=1, padding=15),
         widget.TextBox(name="power", text="⏻", padding=5, fontsize=16,
@@ -1070,17 +1115,46 @@ def restore_fallbacks():
         sink.headphones.release({d["name"]: d for d in items("sinks")})
 
 
+# Apps to open at login. A menu asks which profile to start. Escape opens nothing.
+work_terminal = [terminal, "--class", "work-session,Alacritty", "--working-directory",
+                 os.path.expanduser(WORK_DIR), "-e", "zsh", "-ic", "claude --resume; exec zsh"]
+profiles = {
+    "Private": [["zen-browser"], ["Telegram"], ["steam"]],
+    "Work": [["zen-browser"], ["Telegram"], ["discord"], ["slack"]] +
+            ([work_terminal] if WORK_DIR else []),
+}
+fresh_login = False
+
+
+def pick_profile():
+    names = list(profiles)
+    result = subprocess.run(["rofi", "-dmenu", "-i", "-no-custom", "-format", "i",
+                             "-p", "Start", "-lines", str(len(names))],
+                            input="\n".join(names), text=True, capture_output=True)
+    index = result.stdout.strip()
+    return names[int(index)] if result.returncode == 0 and index.isdecimal() else None
+
+
+async def start_profile():
+    name = await asyncio.to_thread(pick_profile)
+    for command in profiles.get(name, []):
+        try:
+            subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            logger.exception("Could not start %s", command[0])
+
+
 @hook.subscribe.startup_once
 def startup_once():
+    global fresh_login
+    fresh_login = True
     subprocess.call([scripts_path + "autostart.sh"])
 
 @hook.subscribe.startup_complete
 def startup_complete():
     subprocess.call([scripts_path + "xrandr_setup.sh", "-m"])
-    subprocess.Popen(["discord"])
-    subprocess.Popen(["Telegram"])
-    subprocess.Popen(["zen-browser"])
-    subprocess.Popen(["slack"])
+    if fresh_login:
+        create_task(start_profile())
 
 # @hook.subscribe.startup
 # def start_always():
@@ -1095,6 +1169,10 @@ def client_new(client):
         client.togroup("1")
     elif 'emacs' in info['wm_class']:
         client.togroup("2")
+    elif 'work-session' in info['wm_class']:
+        client.togroup("4")
+    elif 'steam' in info['wm_class']:
+        client.togroup("6")
     elif 'slack' in info['wm_class']:
         client.togroup("8")
     elif 'discord' in info['wm_class']:
