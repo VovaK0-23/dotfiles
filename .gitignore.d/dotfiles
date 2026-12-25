@@ -16,3 +16,4 @@
 
 # Neovim undo history holds the contents of edited files
 .config/nvim/undo/
+.config/picom/*.pre-*
