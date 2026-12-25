@@ -7,7 +7,10 @@ import subprocess
 import sys
 
 WAYLAND = bool(os.environ.get("WAYLAND_DISPLAY"))
+HYPRLAND = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
 LOCK = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "lock.sh")]
+# Hyprland 0.57 only accepts the Lua dispatcher form.
+LOGOUT = ["hyprctl", "dispatch", "hl.dsp.exit()"]
 
 
 def qtile_client():
@@ -116,7 +119,7 @@ def close_running_calendar():
 
 
 def choose(prompt, options):
-    icons = {"Lock": "\uf023", "Suspend": "\uf186", "Reboot": "\uf01e",
+    icons = {"Lock": "\uf023", "Logout": "\uf08b", "Suspend": "\uf186", "Reboot": "\uf01e",
              "Shut down": "\uf011", "Cancel": "\uf00d"}
     labels = list(options)
     rows = [f'<span font_desc="SauceCodePro Nerd Font Mono 15">{icons[label]}</span>   {label}'
@@ -136,6 +139,12 @@ def power_menu():
                "Suspend": ["systemctl", "suspend"],
                "Reboot": ["systemctl", "reboot"],
                "Shut down": ["systemctl", "poweroff"]}
+    if HYPRLAND:
+        # Leave the compositor cleanly. A session kill makes start-hyprland abort.
+        actions = {"Lock": LOCK, "Logout": LOGOUT,
+                   "Suspend": ["systemctl", "suspend"],
+                   "Reboot": ["systemctl", "reboot"],
+                   "Shut down": ["systemctl", "poweroff"]}
     action = choose("Power", actions)
     if action not in actions:
         return
