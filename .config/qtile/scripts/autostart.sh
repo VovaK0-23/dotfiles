@@ -11,4 +11,6 @@ dunst &
 light-locker &
 xfce4-clipman &
 blueman-applet &
+udiskie --smart-tray &
+playerctld daemon
 sudo timeshift --check

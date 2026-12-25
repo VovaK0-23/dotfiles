@@ -27,6 +27,7 @@ import math
 from pathlib import Path
 import psutil  # type: ignore[import-untyped]
 import xcffib
+import xcffib.screensaver
 import xcffib.xkb as xkb
 import os
 import subprocess
@@ -35,7 +36,7 @@ import time
 from typing import Dict, Union
 from libqtile import bar, layout, widget, hook, qtile
 from desktop_activity import ActivityGroups, Headphones, audio_activity, items
-from libqtile.config import Click, Drag, Group, Key, Match, Screen
+from libqtile.config import Click, Drag, DropDown, Group, Key, Match, ScratchPad, Screen
 from libqtile.lazy import lazy
 from libqtile.log_utils import logger
 from libqtile.widget.base import BackgroundPoll
@@ -105,6 +106,15 @@ keys = [
     Key([], "XF86AudioLowerVolume", lazy.function(lambda q: output_volume(q, -5))),
     Key([], "XF86AudioMute", lazy.function(lambda q: output_volume(q, None))),
 
+    Key([], "XF86AudioPlay", lazy.spawn("playerctl play-pause")),
+    Key([], "XF86AudioPause", lazy.spawn("playerctl play-pause")),
+    Key([], "XF86AudioStop", lazy.spawn("playerctl stop")),
+    Key([], "XF86AudioNext", lazy.spawn("playerctl next")),
+    Key([], "XF86AudioPrev", lazy.spawn("playerctl previous")),
+
+    Key([mod], "grave", lazy.group["scratchpad"].dropdown_toggle("term"), desc="Drop-down terminal"),
+    Key([mod], "Escape", lazy.spawn("light-locker-command --lock"), desc="Lock the screen"),
+
     Key([mod], "Print", lazy.spawn("xfce4-screenshooter")),
     Key([], "Print", lazy.spawn("xfce4-screenshooter -r")),
 ]
@@ -148,6 +158,12 @@ for i in groups:
             #     desc="move focused window to group {}".format(i.name)),
         ]
     )
+
+# A terminal that drops down over any workspace. It hides again when it loses focus.
+groups.append(ScratchPad("scratchpad", [
+    DropDown("term", terminal + " --class dropdown", width=0.6, height=0.6, x=0.2, y=0.05,
+             opacity=1, on_focus_lost_hide=True, warp_pointer=True),
+]))
 
 # Colors are from Tomorrow Night or Materia Red colorsheme (aur pkg materia-custom-accent-git)
 colors: Dict[str, Dict[str, str]] = {
@@ -1026,6 +1042,98 @@ class Compositor(BackgroundPoll):
         self.timeout_add(0.5, self.force_update)
 
 
+class NightLight(BackgroundPoll):
+    """Warm the screen colour from evening to morning. Click to switch it off or back on."""
+
+    day, night = 6500, 4500  # colour temperature in kelvin
+    start, end, ramp = 20 * 60, 7 * 60, 60  # minutes after midnight, and minutes to fade
+
+    def __init__(self):
+        super().__init__(name="night_light", font="SauceCodePro Nerd Font", fontsize=15,
+                         padding=6, markup=True, update_interval=60)
+        self.enabled = True
+        self.applied = None
+        self.add_callbacks({"Button1": self.toggle})
+
+    def target(self, now=None):
+        now = now or time.localtime()
+        since = (now.tm_hour * 60 + now.tm_min - self.start) % 1440
+        length = (self.end - self.start) % 1440
+        if not self.enabled or since >= length:
+            return self.day
+        warm = min(1, since / self.ramp, (length - since) / self.ramp)
+        return round((self.day - (self.day - self.night) * warm) / 100) * 100
+
+    def apply(self, temperature):
+        command = ["redshift", "-x"] if temperature == self.day else ["redshift", "-P", "-O", str(temperature)]
+        subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    async def apoll(self):
+        temperature = self.target()
+        # Repeat a warm setting every minute, because a monitor change resets it.
+        if temperature != self.applied or temperature != self.day:
+            await asyncio.to_thread(self.apply, temperature)
+            self.applied = temperature
+        if not self.enabled:
+            color = colors["bright"]["black"]
+        else:
+            color = colors["normal"]["blue" if temperature == self.day else "yellow"]
+        return f'<span foreground="{color}">\uf186</span>'
+
+    def toggle(self):
+        self.enabled = not self.enabled
+        self.force_update()
+
+
+class IdleLock(BackgroundPoll):
+    """Lock the screen after a quiet spell. Click to switch automatic locking off or back on.
+
+    Playing audio, a microphone in use and a fullscreen window all hold the lock off.
+    """
+
+    minutes = 10
+
+    def __init__(self):
+        super().__init__(name="idle_lock", font="SauceCodePro Nerd Font", fontsize=15,
+                         padding=6, markup=True, update_interval=30)
+        self.enabled = True
+        self.locked = False
+        self.add_callbacks({"Button1": self.toggle})
+
+    def idle_seconds(self):
+        conn = self.qtile.core.conn
+        info = conn.conn(xcffib.screensaver.key).QueryInfo(conn.default_screen.root.wid).reply()
+        return info.ms_since_user_input / 1000
+
+    def fullscreen(self):
+        return any(s.group and s.group.current_window and s.group.current_window.fullscreen
+                   for s in self.qtile.screens)
+
+    @staticmethod
+    def in_use():
+        listeners, _, playing = audio_activity()
+        return bool(listeners or playing)
+
+    async def apoll(self):
+        if self.idle_seconds() < self.minutes * 60:
+            self.locked = False
+        elif self.enabled and not self.locked and not self.fullscreen():
+            if not await asyncio.to_thread(self.in_use):
+                self.locked = True
+                self.lock()
+        color = colors["normal"]["blue"] if self.enabled else colors["bright"]["black"]
+        return f'<span foreground="{color}">\uf023</span>'
+
+    @staticmethod
+    def lock():
+        subprocess.Popen(["light-locker-command", "--lock"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def toggle(self):
+        self.enabled = not self.enabled
+        self.force_update()
+
+
 def bar_menu(action):
     return {"Button1": lazy.spawn(["/usr/bin/python", scripts_path + "bar-menu.py", action])}
 
@@ -1071,6 +1179,8 @@ def init_widgets(right=True):
         Language(),
         NordLayer(),
         Compositor(),
+        NightLight(),
+        IdleLock(),
         widget.Systray(),
         widget.Sep(linewidth=1, padding=15),
         widget.TextBox(name="power", text="⏻", padding=5, fontsize=16,
