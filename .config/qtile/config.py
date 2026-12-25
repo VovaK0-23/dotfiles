@@ -1151,6 +1151,55 @@ class NordLayer(BackgroundPoll):
                 self.force_update()
 
 
+class Updates(BackgroundPoll):
+    """Show how many packages can be upgraded, and whether they have waited long enough."""
+
+    # A fresh batch can still be replaced. A week is long enough to install it.
+    wait_hours = 7 * 24
+
+    def __init__(self):
+        super().__init__(name="updates", font="SauceCodePro Nerd Font", fontsize=14,
+                         padding=6, markup=True, update_interval=1800)
+        self.add_callbacks({"Button1": self.open})
+
+    @staticmethod
+    def age_hours(line):
+        match = re.search(r"\[(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?\]\s*$", line)
+        if not match:
+            return 0
+        days, hours, minutes = (int(part or 0) for part in match.groups())
+        return days * 24 + hours + minutes / 60
+
+    def pending(self):
+        # yay lists both repository and AUR upgrades, with how long each one has waited.
+        result = subprocess.run(["/usr/bin/yay", "-Qu"], capture_output=True, text=True, timeout=90)
+        lines = [line for line in result.stdout.splitlines() if " -> " in line]
+        oldest = max((self.age_hours(line) for line in lines), default=0)
+        return len(lines), oldest
+
+    async def apoll(self):
+        if TESTING:
+            return ""
+        try:
+            count, oldest = await asyncio.to_thread(self.pending)
+        except (OSError, subprocess.SubprocessError):
+            logger.exception("Could not check package updates")
+            return f'<span foreground="{colors["bright"]["black"]}">󰏔  —</span>'
+        if count == 0:
+            return f'<span foreground="{colors["bright"]["black"]}">󰏔  0</span>'
+        if oldest < self.wait_hours:
+            # Clock: the oldest upgrade is still under a week old, so wait.
+            color, advice = colors["normal"]["yellow"], ""
+        else:
+            # Download arrow: the oldest upgrade has waited long enough to install.
+            color, advice = colors["normal"]["red"], ""
+        return f'<span foreground="{color}">󰏔  {count}  {advice}</span>'
+
+    def open(self):
+        subprocess.Popen([terminal, "-e", "/usr/bin/yay"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 class Compositor(BackgroundPoll):
     """Show whether picom is running. Click to switch it on or off."""
 
@@ -1395,6 +1444,9 @@ def init_widgets(right=True):
         *([] if WAYLAND else [Compositor()]),
         NightLight(),
         IdleLock(),
+        # The update count is only on the X11 bar.
+        *([] if WAYLAND else [widget.Sep(linewidth=1, padding=15), Updates(),
+                              widget.Sep(linewidth=1, padding=15)]),
         widget.StatusNotifier() if WAYLAND else widget.Systray(),
         widget.Sep(linewidth=1, padding=15),
         widget.TextBox(name="power", text="⏻", padding=5, fontsize=16,
