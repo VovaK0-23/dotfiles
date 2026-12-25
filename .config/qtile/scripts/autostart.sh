@@ -10,4 +10,5 @@ emacs --daemon &
 dunst &
 light-locker &
 xfce4-clipman &
+blueman-applet &
 sudo timeshift --check

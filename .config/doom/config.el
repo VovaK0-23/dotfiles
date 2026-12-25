@@ -48,6 +48,15 @@
 ;; If you use `org' and don't want your org files in the default location below,
 ;; change `org-directory'. It must be set before org loads!
 (setq org-directory "~/org/")
+(setq org-agenda-files '("~/org/work.org"))
+(setq org-log-into-drawer t)
+
+;; Ensure clock entries are kept when clocking out
+(setq org-clock-out-remove-zero-time-clocks nil)
+
+;; Persist the clock across Emacs sessions
+(setq org-clock-persist 'history)
+(org-clock-persistence-insinuate)
 
 (setq mode-require-final-newline t)
 
@@ -70,9 +79,34 @@
 (add-hook 'typescript-mode-hook 'prettier-js-mode)
 (add-hook 'typescript-tsx-mode-hook 'prettier-js-mode)
 (add-hook 'css-mode-hook 'prettier-js-mode)
+(add-hook 'rjsx-mode-hook 'prettier-js-mode)
+(add-hook 'rjsx-mode-hook #'lsp)
 
 (add-hook 'ruby-mode-hook (lambda ()
                             (add-hook 'before-save-hook  'lsp-format-buffer)))
+
+(defun erb-format-on-save ()
+  (interactive)
+  (when (and (buffer-file-name)
+             (string-suffix-p ".html.erb" (buffer-file-name)))
+    (let ((default-directory (projectile-project-root)))
+      (if (projectile-project-p)
+          (progn
+            (shell-command (format "bundle exec erb-format %s --print-width 140 --write" (shell-quote-argument buffer-file-name)))
+            (revert-buffer t t t)) ; Revert buffer to reflect changes
+        (message "Not in a Projectile project")))))
+
+(add-hook 'after-save-hook 'erb-format-on-save)
+
+(defun my/org-clock-in-or-out ()
+  "Clock in when the TODO state is changed to 'STRT', otherwise clock out."
+  (if (string= org-state "STRT")
+      (org-clock-in)
+    (when (org-clock-is-active)
+      (org-clock-out))))
+
+(add-hook 'org-after-todo-state-change-hook 'my/org-clock-in-or-out)
+
 
 ;; Whenever you reconfigure a package, make sure to wrap your config in an
 ;; `after!' block, otherwise Doom's defaults may override your settings. E.g.
@@ -106,20 +140,34 @@
 ;; You can also try 'gd' (or 'C-c c d') to jump to their definition and see how
 ;; they are implemented.
 
-(use-package reverse-im
+(use-package! reverse-im
   :custom (reverse-im-input-methods '("russian-computer"))
   :config (reverse-im-mode t) )
 
+(use-package! ocamlformat
+  :hook (tuareg-mode . (lambda ()
+                         (add-hook 'before-save-hook #'ocamlformat-before-save nil t)))
+  :config
+  (setq ocamlformat-enable 'enable))
+
+
 (defun format-buffer-my ()
   (interactive)
-  (pcase (car(last(split-string buffer-file-name "\\.")))
-    ("scss" (shell-command (format "sass-lint-auto-fix %s" (shell-quote-argument buffer-file-name))))))
+  (let ((ext (car (last (split-string buffer-file-name "\\."))))
+        (default-directory (projectile-project-root)))
+    (pcase ext
+      ("scss" (shell-command (format "sass-lint-auto-fix %s" (shell-quote-argument buffer-file-name))))
+      ("erb" (if default-directory
+                 (shell-command (format "bundle exec erb-format %s" (shell-quote-argument buffer-file-name)))
+               (message "Not in a Projectile project")))
+      (_ (message "Unsupported file type")))))
+
 
 (defun no-easy-keys ()
-  (dolist (tuple '(("<left>" . "h" )
-                   ("<down>" . "j")
-                   ("<up>" . "k")
-                   ("<right>" . "l")))
+  (dolist ( tuple '(("<left>" . "h" )
+                    ("<down>" . "j")
+                    ("<up>" . "k")
+                    ("<right>" . "l")))
     (evil-global-set-key 'normal (kbd (car tuple))
                          (lambda ()
                            (interactive)
@@ -127,16 +175,16 @@
 
 (no-easy-keys)
 
-(evil-global-set-key 'normal (kbd "C-u") 
-                     (lambda () 
-                       (interactive) 
-                       (evil-scroll-up evil-this-motion-count) 
+(evil-global-set-key 'normal (kbd "C-u")
+                     (lambda ()
+                       (interactive)
+                       (evil-scroll-up evil-this-motion-count)
                        (evil-scroll-line-to-center evil-this-motion-count)))
 
-(evil-global-set-key 'normal (kbd "C-d") 
-                     (lambda () 
-                       (interactive) 
-                       (evil-scroll-down evil-this-motion-count) 
+(evil-global-set-key 'normal (kbd "C-d")
+                     (lambda ()
+                       (interactive)
+                       (evil-scroll-down evil-this-motion-count)
                        (evil-scroll-line-to-center evil-this-motion-count)))
 
 (message "(,-,)")

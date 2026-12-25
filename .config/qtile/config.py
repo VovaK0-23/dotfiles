@@ -21,14 +21,32 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import asyncio
+import json
+import math
+from pathlib import Path
+import psutil  # type: ignore[import-untyped]
+import xcffib
+import xcffib.xkb as xkb
 import os
 import subprocess
+import time
 
 from typing import Dict, Union
-from libqtile import bar, layout, widget, hook
+from libqtile import bar, layout, widget, hook, qtile
+from desktop_activity import ActivityGroups, Headphones, audio_activity, items
 from libqtile.config import Click, Drag, Group, Key, Match, Screen
 from libqtile.lazy import lazy
+from libqtile.log_utils import logger
+from libqtile.widget.base import BackgroundPoll
+from libqtile.utils import create_task
 from libqtile.utils import guess_terminal, send_notification
+
+try:
+    # Device and VPN identifiers live in an untracked private.py next to this file.
+    from private import ACCENTUM, NORDLAYER_GATEWAY
+except ImportError:
+    ACCENTUM = NORDLAYER_GATEWAY = ""
 
 mod = "mod4"
 terminal = guess_terminal()
@@ -71,9 +89,10 @@ keys = [
     Key([mod], "p", lazy.spawn("pamac-manager")),
     Key([mod], "d", lazy.spawn('rofi -show combi')),
     Key([mod], "f", lazy.spawn("thunar")),
-    Key([mod], "b", lazy.spawn("chromium")),
+    Key([mod], "b", lazy.spawn("zen-browser")),
     Key([mod, "shift"], 'v', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -v")),
     Key([mod, "shift"], 'b', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -h")),
+    Key([mod, "shift"], 'm', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -m")),
 
     Key([], "XF86AudioRaiseVolume", lazy.spawn("amixer -q set Master 5%+")),
     Key([], "XF86AudioLowerVolume", lazy.spawn("amixer -q set Master 5%-")),
@@ -185,9 +204,789 @@ widget_defaults = dict(
 
 extension_defaults = widget_defaults.copy()
 
+
+class Language(widget.TextBox):
+    """Show the active XKB layout and keep the session keymap after a keyboard reconnects."""
+    device = xkb.ID.UseCoreKbd
+    connection = None
+    layouts: tuple[str, ...] = ("us",)
+    keymap = None  # (setxkbmap settings, compiled symbols) last seen in agreement
+    check = None
+    restored = 0.0
+
+    def __init__(self):
+        super().__init__(text="us", name="layout", font="Noto Sans Bold",
+                         fontsize=14, foreground=colors["normal"]["red"])
+        self.add_callbacks({"Button1": lambda: self.cycle(1),
+                            "Button3": lambda: self.cycle(-1)})
+
+    def timer_setup(self):
+        self.close_listener()
+        self.connection = xcffib.connect()
+        self.keyboard = self.connection(xkb.key)
+        self.keyboard.UseExtension(1, 0).reply()
+        self.root = self.connection.get_setup().roots[0].root
+        name = "_XKB_RULES_NAMES"
+        self.names_atom = self.connection.core.InternAtom(False, len(name), name).reply().atom
+        group = xkb.StatePart.GroupState
+        new_keyboard = xkb.EventType.NewKeyboardNotify
+        self.keyboard.SelectEvents(self.device, xkb.EventType.StateNotify | new_keyboard,
+                                   0, new_keyboard, 0, 0, [group, group])
+        self.loop = asyncio.get_running_loop()
+        self.loop.add_reader(self.connection.get_file_descriptor(), self.refresh)
+        self.keymap = None
+        self.refresh()
+        self.check_keymap()
+
+    def settings(self):
+        # setxkbmap stores rules, model, layout, variant and options on the root window.
+        value = self.connection.core.GetProperty(
+            False, self.root, self.names_atom, 0, 0, 1024).reply().value.to_string()
+        return tuple((value.split("\0") + [""] * 5)[:5])
+
+    def symbols(self):
+        atom = self.keyboard.GetNames(self.device, xkb.NameDetail.Symbols).reply().symbolsName
+        return self.connection.core.GetAtomName(atom).reply().name.to_string()
+
+    def refresh(self):
+        # XKB multiplexes events on one opcode. Read the actual state after a change.
+        changed = False
+        while (event := self.connection.poll_for_event()) is not None:
+            changed = changed or isinstance(event, xkb.NewKeyboardNotifyEvent)
+        if changed and not self.check:
+            # setxkbmap loads the keymap before it stores its settings. Wait for both.
+            self.check = self.timeout_add(0.5, self.check_keymap)
+        self.show()
+
+    def show(self):
+        self.layouts = tuple(filter(None, self.settings()[2].split(","))) or ("us",)
+        group = self.keyboard.GetState(self.device).reply().group
+        self.update(self.layouts[group] if group < len(self.layouts) else "??")
+
+    def check_keymap(self):
+        self.check = None
+        if self.finalized or self.connection is None:
+            return
+        settings, symbols = self.settings(), self.symbols()
+        # X gives a reconnected keyboard the system layout. The stored settings stay
+        # the same while the compiled keymap changes, so apply them again.
+        if (self.keymap and self.keymap[0] == settings and self.keymap[1] != symbols and
+                time.monotonic() - self.restored > 5):
+            self.restored = time.monotonic()
+            self.keymap = None
+            rules, model, layouts, variants, options = settings
+            logger.warning("Keyboard layout was reset to %s. Restoring %s.", symbols, layouts)
+            subprocess.Popen(["setxkbmap", "-rules", rules, "-model", model, "-layout", layouts,
+                              "-variant", variants, "-option", "", "-option", options])
+        else:
+            self.keymap = (settings, symbols)
+        self.show()
+
+    def cycle(self, step):
+        group = self.keyboard.GetState(self.device).reply().group
+        target = (group + step) % len(self.layouts)
+        self.keyboard.LatchLockState(self.device, 0, 0, True, target, 0, False, 0)
+        self.connection.flush()
+
+    def close_listener(self):
+        if self.check:
+            self.check.cancel()
+            self.check = None
+        if self.connection is not None:
+            self.loop.remove_reader(self.connection.get_file_descriptor())
+            self.connection.disconnect()
+            self.connection = None
+
+    def finalize(self):
+        self.close_listener()
+        super().finalize()
+
+
+class ScreenCapture(BackgroundPoll):
+    """X11 has no universal capture event. Combine app and PipeWire signals."""
+    monitor = None
+    sharing = False
+
+    def __init__(self):
+        super().__init__(text="", name="screen_capture", foreground="#ff4545",
+                         fontsize=17, padding=0, update_interval=3)
+
+    def timer_setup(self):
+        super().timer_setup()
+        self.monitor = create_task(self.watch_video())
+
+    def finalize(self):
+        if self.monitor:
+            self.monitor.cancel()
+        super().finalize()
+
+    @staticmethod
+    def screen_node(info):
+        props = info.get("props", {})
+        role = str(props.get("media.role", "")).lower()
+        name = str(props.get("node.name", "")).lower()
+        return (info.get("state") == "running" and
+                "Video" in str(props.get("media.class", "")) and
+                (role in ("screen", "screencast", "screenshare") or
+                 any(s in name for s in ("screencast", "screen-cast", "xdg-desktop-portal"))))
+
+    async def watch_video(self):
+        while True:
+            nodes = {}
+            proc = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "pw-dump", "-N", "-m", stdout=asyncio.subprocess.PIPE, limit=8 << 20)
+                while True:
+                    data = await proc.stdout.readuntil(b"\n]\n")
+                    for obj in json.loads(data):
+                        key = obj["id"]
+                        if obj.get("info") is None:
+                            nodes.pop(key, None)
+                        elif obj.get("type") == "PipeWire:Interface:Node" or key in nodes:
+                            nodes.setdefault(key, {}).update(obj["info"])
+                    active = any(self.screen_node(info) for info in nodes.values())
+                    if active != self.sharing:
+                        self.sharing = active
+                        self.force_update()
+            except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+                self.sharing = False
+            finally:
+                if proc and proc.returncode is None:
+                    proc.terminate()
+                    await proc.wait()
+            await asyncio.sleep(5)
+
+    @staticmethod
+    def obs_active(log):
+        return any(log.rfind(f"==== {mode} Start") > log.rfind(f"==== {mode} Stop")
+                   for mode in ("Recording", "Streaming"))
+
+    @classmethod
+    def recording(cls):
+        for process in psutil.process_iter(["name"]):
+            name = process.info["name"]
+            if name not in ("obs", "obs-studio", "ffmpeg", "avconv", "gpu-screen-reco"):
+                continue
+            try:
+                if process.uids().real != os.getuid():
+                    continue
+                if name in ("obs", "obs-studio"):
+                    for file in process.open_files():
+                        if "/obs-studio/logs/" in file.path and file.path.endswith(".txt"):
+                            if cls.obs_active(Path(file.path).read_text(errors="replace")):
+                                return True
+                elif name in ("ffmpeg", "avconv") and "x11grab" in process.cmdline():
+                    return True
+                elif name == "gpu-screen-reco" and "-r" not in process.cmdline():
+                    return True
+            except (psutil.Error, OSError):
+                continue
+        return False
+
+    async def apoll(self):
+        titles = ("is sharing your screen", "is sharing a window", "you are screen sharing",
+                  "is sharing your entire screen", "screen sharing indicator")
+        visible = any(any(t in (w.name or "").lower() for t in titles)
+                      for w in self.qtile.windows_map.values() if hasattr(w, "name"))
+        return " ● " if self.sharing or visible or await asyncio.to_thread(self.recording) else ""
+
+
+class AudioDevice(widget.TextBox):
+    """Show the default PipeWire device and select it through rofi."""
+    watcher = None
+    selecting = False
+
+    def __init__(self, kind, icon):
+        self.kind = kind
+        self.symbol = icon
+        super().__init__(text=icon, name="audio_" + kind, padding=5, markup=False,
+                         font="SauceCodePro Nerd Font", fontsize=13,
+                         foreground=colors["normal"]["blue"])
+        self.add_callbacks({"Button1": self.choose})
+        if kind == "source":
+            self.add_callbacks({"Button2": self.toggle_meter,
+                                "Button3": lambda: create_task(self.mute())})
+
+        else:
+            self.headphones = Headphones()
+            self.volume_lock = asyncio.Lock()
+            self.add_callbacks({
+                "Button3": self.open_mixer,
+                "Button4": lambda: create_task(self.adjust_volume(2)),
+                "Button5": lambda: create_task(self.adjust_volume(-2)),
+            })
+
+    listeners = ()
+    audio_pids: frozenset[int] = frozenset()
+    audio_names: frozenset[str] = frozenset()
+    activity_task = None
+    mixer_until = 0.0
+
+    def open_mixer(self):
+        for win in self.qtile.windows_map.values():
+            if getattr(win, "group", None) and "pavucontrol" in (win.get_wm_class() or ()):
+                self.position_mixer(win)
+                return
+        self.mixer_until = time.monotonic() + 10
+        self.qtile.spawn("pavucontrol --tab=1")
+
+    def position_mixer(self, win):
+        self.mixer_until = 0
+        screen = self.bar.screen
+        if win.group != screen.group:
+            win.togroup(screen.group.name)
+        win.minimized = False
+        win.floating = True
+        width, height = min(730, screen.width - 16), min(530, screen.dheight - 16)
+        x = self.bar.x + self.offsetx + self.width // 2 - width // 2
+        x = max(screen.x + 8, min(x, screen.x + screen.width - width - 8))
+        win.tweak_float(x=x, y=screen.dy + 4, w=width, h=height)
+        win.bring_to_front()
+        screen.group.focus(win, warp=False)
+
+    def update_streams(self):
+        if not self.activity_task or self.activity_task.done():
+            self.activity_task = create_task(self.read_streams())
+        else:
+            self.streams_changed = True
+
+    async def read_streams(self):
+        while True:
+            self.streams_changed = False
+            await asyncio.sleep(.15)
+            try:
+                listeners, pids, names = await asyncio.to_thread(audio_activity)
+                source = self.qtile.widgets_map["audio_source"]
+                if listeners != source.listeners:
+                    source.listeners = listeners
+                    await source.refresh()
+                if pids != self.audio_pids or names != self.audio_names:
+                    self.audio_pids, self.audio_names = pids, names
+                    for screen in self.qtile.screens:
+                        if screen.top and screen.top.qtile:
+                            screen.top.draw()
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                logger.exception("Could not read audio activity")
+            if not self.streams_changed:
+                return
+
+    def button_press(self, x, y, button):
+        # Keep the old left-click mute target at the end of the output label.
+        if self.kind == "sink" and button == 1 and self.text.endswith("%"):
+            suffix = self.text.rsplit(" ", 1)[-1]
+            width, _ = self.drawer.max_layout_size([suffix], self.font, self.fontsize)
+            if x >= self.width - self.padding - width:
+                create_task(self.mute())
+                return
+        super().button_press(x, y, button)
+
+    @staticmethod
+    def output_percent(device):
+        # PulseAudio's 100% reference is 65536. Use the quieter stereo channel.
+        return round(min(ch["value"] for ch in device["volume"].values()) * 100 / 65536)
+
+    def set_step(self, delta):
+        name = self.pactl("get-default-sink")
+        for device in self.devices():
+            if device["name"] == name:
+                target = max(0, min(100, self.output_percent(device) + delta))
+                # One absolute value per channel avoids relative stereo drift.
+                levels = [f"{target}%"] * len(device["volume"])
+                self.pactl("set-sink-volume", str(device["index"]), *levels)
+                return
+
+    async def adjust_volume(self, delta):
+        # Serialize fast wheel events so each reads the previous step's result.
+        async with self.volume_lock:
+            if self.finalized:
+                return
+            try:
+                await asyncio.to_thread(self.set_step, delta)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                logger.exception("Could not adjust output volume")
+
+    meter_task = None
+    meter_device = None
+    meter_enabled = True
+    level = 0
+
+    def calculate_length(self):
+        # Reserve the level bars only while the meter is drawn.
+        meter = self.kind == "source" and self.meter_enabled and self.meter_device
+        return super().calculate_length() + (21 if meter else 0)
+
+    def draw_at_default_position(self):
+        if self.kind == "source" and self.meter_enabled and self.meter_device:
+            ctx = self.drawer.ctx
+            ctx.save()
+            for i, color in enumerate(("#78b9ad", "#71d7ab", "#88ec96", "#ffe072", "#ff735c")):
+                self.drawer.set_source_rgb(color if self.level > i else "#50575d")
+                ctx.rectangle(self.width - 24 + i * 4, self.height // 2 + 7 - (4 + 3*i),
+                              3, 4 + 3*i)
+                ctx.fill()
+            ctx.restore()
+        super().draw_at_default_position()
+
+    def toggle_meter(self):
+        self.meter_enabled = not self.meter_enabled
+        self.sync_meter(self.meter_device)
+
+    def sync_meter(self, device):
+        if self.meter_task:
+            self.meter_task.cancel()
+            self.meter_task = None
+        self.meter_device = device
+        self.level = 0
+        if self.meter_enabled and device:
+            self.meter_task = create_task(self.watch_peaks(device))
+        if not self.finalized:
+            # The widget width changes with the meter, so lay out the whole bar.
+            self.bar.draw()
+
+    def show_peak(self, peak):
+        # Fast attack and a short decay. Ignore the room noise floor.
+        db = 20 * math.log10(max(peak, 1e-6))
+        bars = sum(db >= limit for limit in (-53, -42, -32, -21, -8))
+        level = max(bars, self.level - 1)
+        if level != self.level:
+            self.level = level
+            self.draw()
+
+    async def watch_peaks(self, device):
+        while True:
+            proc = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    scripts_path + "mic-peak", device, stdout=asyncio.subprocess.PIPE)
+                while True:
+                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=0.4)
+                    if not line:
+                        break
+                    self.show_peak(float(line))
+            except (OSError, ValueError, asyncio.TimeoutError):
+                pass
+            finally:
+                if proc and proc.returncode is None:
+                    try:
+                        proc.terminate()
+                    except ProcessLookupError:
+                        pass
+                    await proc.wait()
+            self.level = 0
+            self.draw()
+            await asyncio.sleep(2)
+
+    @staticmethod
+    def pactl(*args):
+        return subprocess.check_output(
+            ["/usr/bin/pactl", "-f", "json", *args], text=True,
+            stderr=subprocess.PIPE, timeout=5).strip()
+
+    def devices(self):
+        items = json.loads(self.pactl("list", self.kind + "s"))
+        return [d for d in items if not d["name"].endswith(".monitor")]
+
+    @staticmethod
+    def label(device):
+        default = device["name"]
+        desc = device["description"]
+        if "Scarlett" in desc:
+            for key, label in (("__Mic1__", "Mic 1"), ("__Mic2__", "Mic 2"),
+                               ("__Line2__", "In 3+4")):
+                if key in default:
+                    return label
+            return "Scarlett"
+        if "hdmi" in default:
+            return "HDMI"
+        return desc.split()[0][:12]
+
+    @staticmethod
+    def battery(device):
+        path = device["properties"].get("api.bluez5.path")
+        if not path:
+            return ""
+        try:
+            result = subprocess.check_output(
+                ["busctl", "--system", "get-property", "org.bluez", path,
+                 "org.bluez.Battery1", "Percentage"], text=True,
+                stderr=subprocess.DEVNULL, timeout=3)
+            percent = int(result.split()[1])
+            icon = ("\uf244", "\uf243", "\uf242", "\uf241", "\uf240")[min(4, (percent + 12) // 25)]
+            # The icon is wider than one cell, so it needs two spaces before the number.
+            return f" {icon}  {percent}%"
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            return ""
+
+    # ACCENTUM reports charge over HFP, even when playback uses A2DP.
+    accentum = "dev_" + ACCENTUM
+    battery_retry = None
+    retried_sink = None
+    last_charge = ""
+    last_charge_time = 0.0
+
+    def missing_profile(self, index):
+        default = self.pactl("get-default-sink")
+        for device in self.devices():
+            path = device["properties"].get("api.bluez5.path", "")
+            if (device["index"] != index or device["name"] != default or
+                    not path.endswith("/" + self.accentum) or self.battery(device)):
+                continue
+            cards = json.loads(self.pactl("list", "cards"))
+            for card in cards:
+                if card["properties"].get("api.bluez5.path") != path:
+                    continue
+                if (card["active_profile"].startswith("a2dp-sink") and
+                        not any(p.startswith("headset-head-unit") for p in card["profiles"])):
+                    return path
+        return None
+
+    async def restore_battery(self, index):
+        # A ConnectProfile call can return while BlueZ is still negotiating.
+        # Only a fresh Battery1 reading counts as recovery.
+        delays = (5, 8, 8, 8, 10, 15, 30, 60, 180, 300)
+        attempt = 0
+        while not self.finalized and self.retried_sink == index:
+            await asyncio.sleep(delays[min(attempt, len(delays) - 1)])
+            attempt += 1
+            try:
+                path = await asyncio.to_thread(self.missing_profile, index)
+                if self.finalized or self.retried_sink != index:
+                    return
+                if path:
+                    proc = await asyncio.create_subprocess_exec(
+                        "busctl", "--system", "--timeout=15s", "call", "org.bluez", path,
+                        "org.bluez.Device1", "ConnectProfile", "s",
+                        "0000111e-0000-1000-8000-00805f9b34fb",
+                        stdout=subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+                    _, error = await proc.communicate()
+                    if proc.returncode:
+                        logger.warning("ACCENTUM profile attempt %d: %s", attempt,
+                                       error.decode(errors="replace").strip())
+                    await asyncio.sleep(2)
+                await self.refresh()
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                logger.exception("Could not check ACCENTUM battery")
+
+    def display(self):
+        default = self.pactl("get-default-" + self.kind)
+        for device in self.devices():
+            if device["name"] == default:
+                label = self.label(device)
+                missing = None
+                if self.kind == "sink":
+                    charge = self.battery(device)
+                    path = device["properties"].get("api.bluez5.path", "")
+                    if path.endswith("/" + self.accentum):
+                        if charge:
+                            self.last_charge = charge
+                            self.last_charge_time = time.monotonic()
+                        else:
+                            missing = device["index"]
+                            # Never count a cached reading as a successful retry.
+                            if self.last_charge and time.monotonic() - self.last_charge_time < 600:
+                                icon, percent = self.last_charge.rsplit(" ", 1)
+                                charge = f"{icon} ~{percent}"
+                            else:
+                                charge = " \uf244  …"
+                    label += f"{charge} {self.output_percent(device)}%"
+                return label, device["mute"], default, missing
+        return "—", False, None, None
+
+    async def refresh(self):
+        label, muted, device, missing = await asyncio.to_thread(self.display)
+        if self.finalized:
+            return
+        if missing != self.retried_sink or (missing is not None and
+                (self.battery_retry is None or self.battery_retry.done())):
+            if self.battery_retry and self.battery_retry != asyncio.current_task():
+                self.battery_retry.cancel()
+            self.retried_sink = missing
+            self.battery_retry = (create_task(self.restore_battery(missing))
+                                  if missing is not None else None)
+        color = colors["normal"]["red"] if muted else colors["normal"]["blue"]
+        if self.kind == "source" and self.listeners:
+            if not muted:
+                color = colors["normal"]["yellow"]
+            extra = len(self.listeners) - 2
+            label += " · " + ", ".join(self.listeners[:2]) + (f" +{extra}" if extra > 0 else "")
+        if self.foreground != color:
+            self.set_font(foreground=color)
+        if self.kind == "source":
+            target = None if muted else device
+            if target != self.meter_device:
+                self.sync_meter(target)
+        mute_icon = "\uf131" if self.kind == "source" else "\uf6a9"
+        icon = mute_icon if muted else self.symbol
+        self.update(f"{icon} {label}")
+
+    async def mute(self):
+        try:
+            await asyncio.to_thread(self.pactl, f"set-{self.kind}-mute",
+                                    f"@DEFAULT_{self.kind.upper()}@", "toggle")
+            await self.refresh()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            logger.exception("Could not toggle mute for %s", self.kind)
+
+    def timer_setup(self):
+        if self.kind == "sink":
+            self.watcher = create_task(self.watch())
+
+    async def watch(self):
+        # Subscribe once for both labels, routing and stream activity.
+        while True:
+            proc = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "/usr/bin/pactl", "subscribe", stdout=asyncio.subprocess.PIPE,
+                    env=dict(os.environ, LC_ALL="C"))
+                sink, source = self, self.qtile.widgets_map["audio_source"]
+                self.update_streams()
+                await self.headphones.sync()
+                await asyncio.gather(sink.refresh(), source.refresh())
+                next_battery = time.monotonic() + 60
+                while True:
+                    try:
+                        line = await asyncio.wait_for(proc.stdout.readline(),
+                                                      max(0, next_battery - time.monotonic()))
+                    except asyncio.TimeoutError:
+                        await sink.refresh()
+                        next_battery = time.monotonic() + 60
+                        continue
+                    if not line:
+                        break
+                    if b"on source-output " in line or b"on sink-input " in line:
+                        self.update_streams()
+                        continue
+                    if b"on server " in line or b"on sink " in line:
+                        await self.headphones.sync()
+                    if b"on server " in line:
+                        await asyncio.gather(sink.refresh(), source.refresh())
+                    elif b"on card " in line:
+                        await sink.refresh()
+                    elif b"on source " in line:
+                        await source.refresh()
+                    elif b"on sink " in line:
+                        await sink.refresh()
+            except (OSError, ValueError, subprocess.SubprocessError, KeyError):
+                self.update(self.symbol + " —")
+            finally:
+                if proc and proc.returncode is None:
+                    proc.terminate()
+                    await proc.wait()
+            await asyncio.sleep(3)
+
+    def finalize(self):
+        if self.activity_task:
+            self.activity_task.cancel()
+        if self.battery_retry:
+            self.battery_retry.cancel()
+            self.battery_retry = None
+        if self.meter_task:
+            self.meter_task.cancel()
+            self.meter_task = None
+        if self.watcher:
+            self.watcher.cancel()
+            self.watcher = None
+        super().finalize()
+
+    def choose(self):
+        if not self.selecting:
+            self.selecting = True
+            create_task(self.select_device())
+
+    def menu(self):
+        items = self.devices()
+        if not items:
+            raise ValueError("No devices available")
+        default = self.pactl("get-default-" + self.kind)
+        active = next((i for i, d in enumerate(items) if d["name"] == default), -1)
+        title = "Audio output" if self.kind == "sink" else "Audio input"
+        args = ["/usr/bin/rofi", "-dmenu", "-i", "-no-custom", "-format", "i",
+                "-p", title, "-lines", str(len(items))]
+        if active >= 0:
+            args += ["-selected-row", str(active), "-a", str(active)]
+        result = subprocess.run(args, input="\n".join(d["description"] for d in items),
+                                text=True, capture_output=True)
+        if result.returncode == 0:
+            target = items[int(result.stdout)]["name"]
+            return target
+        elif result.returncode != 1:
+            raise ValueError("Device menu failed")
+
+    async def select_device(self):
+        try:
+            target = await asyncio.to_thread(self.menu)
+            if target and self.kind == "sink":
+                await self.headphones.sync(target)
+            elif target:
+                await asyncio.to_thread(self.pactl, "set-default-source", target)
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            send_notification("Audio", "Could not switch devices. Check audio settings.")
+        finally:
+            self.selecting = False
+
+
+class NordLayer(BackgroundPoll):
+    gateway = NORDLAYER_GATEWAY
+    busy = False
+
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        super().__init__(name="nordlayer", font="SauceCodePro Nerd Font",
+                         fontsize=17, padding=7, markup=True, update_interval=5)
+        self.add_callbacks({
+            "Button1": lambda: self.toggle("timed"),
+            "Button3": lambda: self.toggle("permanent"),
+        })
+
+    @staticmethod
+    def icon(color, glyph):
+        return f'<span foreground="{colors["normal"][color]}">{glyph}</span>'
+
+    @staticmethod
+    def cli(*args):
+        return subprocess.check_output(
+            ["/usr/bin/nordlayer", "--silent", *args], text=True,
+            stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30
+        )
+
+    def status(self):
+        for line in self.cli("status").splitlines():
+            if line.startswith("VPN:"):
+                return line[4:].strip().lower()
+        return "unknown"
+
+    timer = "qtile-nordlayer.timer"
+
+    @staticmethod
+    def system(*args):
+        return subprocess.check_output(args, text=True, stderr=subprocess.PIPE,
+                                       timeout=8).strip()
+
+    deadline = 0
+    countdown = None
+
+    def timed(self):
+        timers = json.loads(self.system("/usr/bin/systemctl", "--user", "list-timers",
+                                        "--output=json", self.timer))
+        self.deadline = (timers[0].get("next") or 0) / 1_000_000 if timers else 0
+        return bool(self.deadline)
+
+    def remaining(self):
+        seconds = max(0, math.ceil(self.deadline - time.time()))
+        minutes, seconds = divmod(seconds, 60)
+        return self.icon("green", f'\uf023 <span size="small">{minutes:02}:{seconds:02}</span>')
+
+    def tick_countdown(self):
+        self.countdown = None
+        if not self.finalized and not self.busy:
+            self.update(self.remaining())
+            if self.deadline > time.time():
+                self.countdown = self.timeout_add(1, self.tick_countdown)
+            else:
+                self.force_update()
+
+    def stop_countdown(self):
+        if self.countdown:
+            self.countdown.cancel()
+            self.countdown = None
+
+    def cancel_timer(self):
+        self.system("/usr/bin/systemctl", "--user", "stop", self.timer)
+
+    def start_timer(self):
+        self.system("/usr/bin/systemd-run", "--user", "--collect",
+                    "--unit=" + self.timer.removesuffix(".timer"),
+                    "--on-calendar=@" + str(int(time.time()) + 1800),
+                    "--timer-property=AccuracySec=1s",
+                    "/usr/bin/nordlayer", "--silent", "disconnect")
+
+    def current_mode(self):
+        state = self.status()
+        if state.startswith("connected"):
+            return "timed" if self.timed() else "permanent"
+        if state in ("not connected", "disconnected"):
+            if self.timed():
+                self.cancel_timer()
+            return "off"
+        if state.startswith(("connecting", "disconnecting", "reconnecting")):
+            return "busy"
+        return "unknown"
+
+    async def apoll(self):
+        if self.busy:
+            return self.text
+        try:
+            async with self.lock:
+                mode = await self.qtile.run_in_executor(self.current_mode)
+        except (OSError, subprocess.SubprocessError):
+            mode = "unknown"
+        if self.busy:
+            return self.text
+        if mode == "timed":
+            if not self.countdown and self.deadline > time.time():
+                self.countdown = self.timeout_add(1, self.tick_countdown)
+            return self.remaining()
+        self.stop_countdown()
+        color, glyph = {
+            "permanent": ("green", "\uf023"),
+            "off": ("red", "\uf09c"),
+            "busy": ("yellow", "\uf110"),
+            "unknown": ("yellow", "\uf059"),
+        }[mode]
+        return self.icon(color, glyph)
+
+    def toggle(self, requested):
+        if not self.busy:
+            self.stop_countdown()
+            self.busy = True
+            self.update(self.icon("yellow", "\uf110"))
+            create_task(self.switch(requested))
+
+    def change_mode(self, requested):
+        mode = self.current_mode()
+        if mode in ("unknown", "busy"):
+            return "VPN status is changing or unavailable."
+        if mode == requested:
+            self.cli("disconnect")
+            if mode == "timed":
+                self.cancel_timer()
+        elif requested == "timed":
+            self.start_timer()
+            if mode == "off":
+                try:
+                    self.cli("connect", self.gateway)
+                except (OSError, subprocess.SubprocessError):
+                    if self.status() in ("not connected", "disconnected"):
+                        self.cancel_timer()
+                    raise
+        elif mode == "timed":
+            self.cancel_timer()
+        else:
+            self.cli("connect", self.gateway)
+
+    async def switch(self, requested):
+        try:
+            async with self.lock:
+                message = await self.qtile.run_in_executor(self.change_mode, requested)
+            if message:
+                send_notification("NordLayer", message)
+        except (OSError, subprocess.SubprocessError):
+            send_notification("NordLayer", "Could not change VPN mode. Check NordLayer and the timer.")
+        finally:
+            self.busy = False
+            if not self.finalized:
+                self.force_update()
+
+
+def bar_menu(action):
+    return {"Button1": lazy.spawn(["/usr/bin/python", scripts_path + "bar-menu.py", action])}
+
+
 def init_widgets(right=True):
     base_widgets = [
-        widget.GroupBox(
+        ActivityGroups(colors["normal"],
             fontsize=16,
             disable_drag=True,
             highlight_method="text",
@@ -204,38 +1003,31 @@ def init_widgets(right=True):
         widget.Sep(linewidth=1, padding=15),
         widget.TextBox(
             text=" ",
+            mouse_callbacks=bar_menu("calendar"),
             padding=0,
             fontsize=16,
             foreground=colors["normal"]["blue"]
         ),
         widget.Clock(
             font="Noto Sans",
+            mouse_callbacks=bar_menu("calendar"),
             format="%Y-%m-%d %H:%M",
         ),
         widget.Sep(linewidth=1, padding=15),
     ]
 
     all_widgets = base_widgets + [
-        widget.TextBox(
-            text="󰕾 ",
-            padding=0,
-            fontsize=16,
-            foreground=colors["normal"]["blue"]
-        ),
-        widget.Volume(limit_max_volume=True, font="Noto Sans", width=35),
+        ScreenCapture(),
+        AudioDevice("sink", "\uf028"),
         widget.Sep(linewidth=1, padding=15),
-        widget.TextBox(
-            name="layout",
-            font="Noto Sans Bold",
-            fontsize=14,
-            foreground=colors["normal"]["red"],
-            text="us"
-        ),
-        # NB Systray is incompatible with Wayland, consider using StatusNotifier instead
-        # widget.StatusNotifier(),
+        AudioDevice("source", "\uf130"),
+        widget.Sep(linewidth=1, padding=15),
+        Language(),
+        NordLayer(),
         widget.Systray(),
         widget.Sep(linewidth=1, padding=15),
-        widget.QuickExit(default_text='⏻', countdown_format='{}', padding=5, foreground=colors["normal"]["red"]),
+        widget.TextBox(name="power", text="⏻", padding=5, fontsize=16,
+                       mouse_callbacks=bar_menu("power"), foreground=colors["normal"]["red"]),
         widget.Sep(linewidth=0, padding=10),
     ]
     if right:
@@ -244,10 +1036,8 @@ def init_widgets(right=True):
         return base_widgets
 
 screens = [
-    Screen(top=bar.Bar(widgets=init_widgets(), size=26, opacity=0.8,
-        # margin=[top,right,bottom,left]
-        margin=[3,8,3,5]
-    )),
+    # margin=[top,right,bottom,left]
+    Screen(top=bar.Bar(widgets=init_widgets(), size=26, opacity=0.8, margin=[3,8,3,5])),
     Screen(top=bar.Bar(widgets=init_widgets(right=False), size=26, opacity=0.8, margin=[3,8,3,5])),
 ]
 
@@ -258,17 +1048,39 @@ mouse = [
     Click([mod], "Button2", lazy.window.bring_to_front()),
 ]
 
+@hook.subscribe.client_managed
+def place_audio_mixer(client):
+    sink = qtile.widgets_map.get("audio_sink")
+    if (sink and "pavucontrol" in (client.get_wm_class() or ()) and
+            time.monotonic() < sink.mixer_until):
+        qtile.call_soon(sink.position_mixer, client)
+
+
+@hook.subscribe.float_change
+def refresh_fullscreen_markers():
+    for screen in qtile.screens:
+        if screen.top and screen.top.qtile:
+            screen.top.draw()
+
+
+@hook.subscribe.shutdown
+def restore_fallbacks():
+    sink = qtile.widgets_map.get("audio_sink")
+    if sink and sink.headphones.state:
+        sink.headphones.release({d["name"]: d for d in items("sinks")})
+
+
 @hook.subscribe.startup_once
 def startup_once():
     subprocess.call([scripts_path + "autostart.sh"])
 
 @hook.subscribe.startup_complete
 def startup_complete():
-    subprocess.call([scripts_path + "xrandr_setup.sh", "-h"])
-    subprocess.Popen(["nohup", scripts_path + "keyboard_layout.sh"])
+    subprocess.call([scripts_path + "xrandr_setup.sh", "-m"])
     subprocess.Popen(["discord"])
-    subprocess.Popen(["telegram-desktop"])
-    subprocess.Popen(["chromium"])
+    subprocess.Popen(["Telegram"])
+    subprocess.Popen(["zen-browser"])
+    subprocess.Popen(["slack"])
 
 # @hook.subscribe.startup
 # def start_always():
@@ -279,11 +1091,15 @@ def startup_complete():
 def client_new(client):
     info = client.info()
     # send_notification("qtile", f"{info}")
-    if 'chromium' in info['wm_class']:
+    if 'zen' in info['wm_class']:
         client.togroup("1")
+    elif 'emacs' in info['wm_class']:
+        client.togroup("2")
+    elif 'slack' in info['wm_class']:
+        client.togroup("8")
     elif 'discord' in info['wm_class']:
         client.togroup("9")
-    elif 'telegram-desktop' in info['wm_class']:
+    elif 'Telegram' in info['wm_class']:
         client.togroup("0")
 
 dgroups_key_binder = None

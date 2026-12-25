@@ -114,7 +114,23 @@ alias la="lsd -A"
 alias ll="lsd -lhr"
 alias lal="lsd -lAhr"
 alias dots="vcsh dotfiles"
+alias tmacs="emacsclient -nw"
+alias vi="nvim"
 
 eval "$(starship init zsh)"
 eval "$(~/.rbenv/bin/rbenv init - zsh)"
 source "$HOME/.cargo/env"
+
+source <(fzf --zsh)
+[[ ! -r '/home/vova/.opam/opam-init/init.zsh' ]] || source '/home/vova/.opam/opam-init/init.zsh' > /dev/null 2> /dev/null
+
+export PATH="$HOME/.yarn/bin:$HOME/.config/yarn/global/node_modules/.bin:$PATH"
+export PYENV_ROOT="$HOME/.pyenv"
+[[ -d $PYENV_ROOT/bin ]] && export PATH="$PYENV_ROOT/bin:$PATH"
+eval "$(pyenv init - zsh)"
+
+# Added by sonarqube-cli installer
+export PATH="$HOME/.local/share/sonarqube-cli/bin:$PATH"
+
+# Make user-installed Git tools available to interactive shells.
+export PATH="$HOME/.local/bin:$PATH"

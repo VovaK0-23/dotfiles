@@ -35,3 +35,8 @@ style = "Regular"
 
 [window]
 opacity = 0.96
+
+[[keyboard.bindings]]
+key = "Return"
+mods = "Shift"
+chars = "\u001B\r"
