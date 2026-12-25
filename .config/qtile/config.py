@@ -438,16 +438,14 @@ class AudioDevice(widget.TextBox):
         super().__init__(text=icon, name="audio_" + kind, padding=5, markup=False,
                          font="SauceCodePro Nerd Font", fontsize=13,
                          foreground=colors["normal"]["blue"])
-        self.add_callbacks({"Button1": self.choose})
+        self.add_callbacks({"Button1": self.choose,
+                            "Button3": lambda: create_task(self.mute())})
         if kind == "source":
-            self.add_callbacks({"Button2": self.toggle_meter,
-                                "Button3": lambda: create_task(self.mute())})
-
+            self.add_callbacks({"Button2": self.toggle_meter})
         else:
             self.headphones = Headphones()
             self.volume_lock = asyncio.Lock()
             self.add_callbacks({
-                "Button3": self.open_mixer,
                 "Button4": lambda: create_task(self.adjust_volume(2)),
                 "Button5": lambda: create_task(self.adjust_volume(-2)),
             })
@@ -461,7 +459,7 @@ class AudioDevice(widget.TextBox):
     def open_mixer(self):
         for win in self.qtile.windows_map.values():
             if getattr(win, "group", None) and "pavucontrol" in (win.get_wm_class() or ()):
-                # A second right click closes the mixer.
+                # A second click closes the mixer.
                 self.mixer_until = 0
                 win.kill()
                 return
@@ -509,12 +507,12 @@ class AudioDevice(widget.TextBox):
                 return
 
     def button_press(self, x, y, button):
-        # Keep the old left-click mute target at the end of the output label.
+        # A left click on the speaker and volume at the end of the output label opens the mixer.
         if self.kind == "sink" and button == 1 and self.text.endswith("%"):
-            suffix = self.text.rsplit(" ", 1)[-1]
+            suffix = " ".join(self.text.rsplit(" ", 2)[-2:])
             width, _ = self.drawer.max_layout_size([suffix], self.font, self.fontsize)
             if x >= self.width - self.padding - width:
-                create_task(self.mute())
+                self.open_mixer()
                 return
         super().button_press(x, y, button)
 
@@ -661,6 +659,7 @@ class AudioDevice(widget.TextBox):
     retried_sink = None
     last_charge = ""
     last_charge_time = 0.0
+    percent = 0
 
     def missing_profile(self, index):
         default = self.pactl("get-default-sink")
@@ -726,7 +725,8 @@ class AudioDevice(widget.TextBox):
                                 charge = f"{icon} ~{percent}"
                             else:
                                 charge = " \uf244  …"
-                    label += f"{charge} {self.output_percent(device)}%"
+                    label += charge
+                    self.percent = self.output_percent(device)
                 return label, device["mute"], default, missing
         return "—", False, None, None
 
@@ -753,9 +753,16 @@ class AudioDevice(widget.TextBox):
             target = None if muted else device
             if target != self.meter_device:
                 self.sync_meter(target)
-        mute_icon = "\uf131" if self.kind == "source" else "\uf6a9"
-        icon = mute_icon if muted else self.symbol
-        self.update(f"{icon} {label}")
+        if self.kind == "source":
+            icon = "\uf131" if muted else self.symbol
+            self.update(f"{icon} {label}")
+        elif device is None:
+            self.update(label)
+        else:
+            # The speaker follows the level and is crossed out when muted.
+            quiet = "\U000f057f" if self.percent == 0 else "\U000f0580"
+            icon = "\U000f0581" if muted else "\U000f057e" if self.percent >= 50 else quiet
+            self.update(f"{label}  {icon} {self.percent}%")
 
     async def mute(self):
         try:
@@ -1086,18 +1093,25 @@ class NightLight(BackgroundPoll):
 
 
 class IdleLock(BackgroundPoll):
-    """Lock the screen after a quiet spell. Click to switch automatic locking off or back on.
+    """Lock the screen after a quiet spell. Click to keep the machine awake instead.
 
-    Playing audio, a microphone in use and a fullscreen window all hold the lock off.
+    A closed eye locks after the quiet spell and lets the power manager blank the screen
+    and sleep. An open eye stops all of that. Playing audio, a microphone in use and a
+    fullscreen window hold it off in the same way while they last.
     """
 
-    minutes = 10
+    minutes = 15
+    # The open eye lasts until logout. It survives a config reload.
+    awake_flag = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "qtile-awake"
+    presentation = ["xfconf-query", "-c", "xfce4-power-manager",
+                    "-p", "/xfce4-power-manager/presentation-mode"]
 
     def __init__(self):
         super().__init__(name="idle_lock", font="SauceCodePro Nerd Font", fontsize=15,
                          padding=6, markup=True, update_interval=30)
-        self.enabled = True
+        self.enabled = not self.awake_flag.exists()
         self.locked = False
+        self.presenting = None
         self.add_callbacks({"Button1": self.toggle})
 
     def idle_seconds(self):
@@ -1114,15 +1128,24 @@ class IdleLock(BackgroundPoll):
         listeners, _, playing = audio_activity()
         return bool(listeners or playing)
 
+    def present(self, on):
+        """Presentation mode stops the power manager from blanking the screen and sleeping."""
+        if on != self.presenting:
+            subprocess.run(self.presentation + ["-n", "-t", "bool", "-s", str(on).lower()],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.presenting = on
+
     async def apoll(self):
+        busy = self.fullscreen() or await asyncio.to_thread(self.in_use)
+        await asyncio.to_thread(self.present, busy or not self.enabled)
         if self.idle_seconds() < self.minutes * 60:
             self.locked = False
-        elif self.enabled and not self.locked and not self.fullscreen():
-            if not await asyncio.to_thread(self.in_use):
-                self.locked = True
-                self.lock()
-        color = colors["normal"]["blue"] if self.enabled else colors["bright"]["black"]
-        return f'<span foreground="{color}">\uf023</span>'
+        elif self.enabled and not self.locked and not busy:
+            self.locked = True
+            self.lock()
+        if self.enabled:
+            return f'<span foreground="{colors["normal"]["blue"]}">\uf070</span>'
+        return f'<span foreground="{colors["normal"]["yellow"]}">\uf06e</span>'
 
     @staticmethod
     def lock():
@@ -1131,6 +1154,10 @@ class IdleLock(BackgroundPoll):
 
     def toggle(self):
         self.enabled = not self.enabled
+        if self.enabled:
+            self.awake_flag.unlink(missing_ok=True)
+        else:
+            self.awake_flag.touch()
         self.force_update()
 
 
