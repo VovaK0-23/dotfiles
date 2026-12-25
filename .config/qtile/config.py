@@ -37,7 +37,7 @@ import time
 from typing import Dict, Union
 from libqtile import bar, layout, widget, hook, qtile
 from desktop_activity import ActivityGroups, Headphones, audio_activity, items
-from libqtile.config import Click, Drag, DropDown, Group, Key, Match, ScratchPad, Screen
+from libqtile.config import Click, Drag, DropDown, Group, IdleTimer, Key, Match, ScratchPad, Screen
 from libqtile.lazy import lazy
 from libqtile.log_utils import logger
 from libqtile.widget.base import BackgroundPoll
@@ -50,6 +50,15 @@ try:
 except ImportError:
     ACCENTUM = NORDLAYER_GATEWAY = WORK_DIR = ""
 
+# One config serves both sessions. The login screen decides which one starts.
+try:
+    WAYLAND = qtile.core.name == "wayland"
+except AttributeError:  # `qtile check` loads the config without a running session
+    WAYLAND = False
+SESSION = "wayland" if WAYLAND else "x11"
+# A throwaway test instance must not start apps or act on the real session.
+TESTING = bool(os.environ.get("QTILE_TEST"))
+
 mod = "mod4"
 terminal = guess_terminal()
 home = os.path.expanduser("~")
@@ -61,11 +70,26 @@ def output_volume(qtile, step):
         create_task(sink.mute() if step is None else sink.adjust_volume(step))
 
 
+if WAYLAND:
+    def grab(area=""):
+        # Save the picture and copy it to the clipboard.
+        return ["sh", "-c", 'mkdir -p ~/Pictures/Screenshots && '
+                'f=~/Pictures/Screenshots/$(date +%F_%H-%M-%S).png && '
+                f'grim {area} "$f" && wl-copy < "$f" && notify-send Screenshot "$f"']
+    screenshot = grab()
+    screenshot_region = grab('-g "$(slurp)"')
+    clipboard_history = ["sh", "-c", "cliphist list | rofi -dmenu -i -p Clipboard | cliphist decode | wl-copy"]
+else:
+    screenshot = "xfce4-screenshooter"
+    screenshot_region = "xfce4-screenshooter -r"
+    clipboard_history = "xfce4-clipman-history"
+
+
 def show_keys(qtile):
     """List the key bindings in rofi."""
     names = {"mod4": "Super", "shift": "Shift", "control": "Ctrl", "mod1": "Alt"}
     rows = [(" + ".join([names.get(m, m) for m in k.modifiers] + [k.key]), k.desc)
-            for k in keys if not k.key.isdigit()]
+            for k in keys if not k.key.isdigit() and not k.key.startswith(("Cyrillic_", "Ukrainian_"))]
     rows += [("Super + 1…0", "Switch to workspace"),
              ("Super + Shift + 1…0", "Move window to workspace and follow it")]
     width = max(len(combo) for combo, _ in rows)
@@ -115,9 +139,9 @@ keys = [
     Key([mod], "d", lazy.spawn('rofi -show combi'), desc="App launcher"),
     Key([mod], "f", lazy.spawn("thunar"), desc="File manager"),
     Key([mod], "b", lazy.spawn("zen-browser"), desc="Browser"),
-    Key([mod, "shift"], 'v', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -v"), desc="Monitors: vertical layout"),
-    Key([mod, "shift"], 'b', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -h"), desc="Monitors: horizontal layout"),
-    Key([mod, "shift"], 'm', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -m"), desc="Monitors: main only"),
+    Key([mod, "shift"], 'v', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -v " + SESSION), desc="Monitors: vertical layout"),
+    Key([mod, "shift"], 'b', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -h " + SESSION), desc="Monitors: horizontal layout"),
+    Key([mod, "shift"], 'm', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -m " + SESSION), desc="Monitors: main only"),
 
     # Use the bar widget's volume logic. amixer steps drift the stereo channels apart.
     Key([], "XF86AudioRaiseVolume", lazy.function(lambda q: output_volume(q, 5)), desc="Volume up"),
@@ -131,15 +155,36 @@ keys = [
     Key([], "XF86AudioPrev", lazy.spawn("playerctl previous"), desc="Previous track"),
 
     Key([mod], "grave", lazy.group["scratchpad"].dropdown_toggle("term"), desc="Drop-down terminal"),
-    Key([mod], "Escape", lazy.spawn("light-locker-command --lock"), desc="Lock the screen"),
+    Key([mod], "Escape", lazy.spawn(scripts_path + "lock.sh"), desc="Lock the screen"),
     Key([mod], "u", lazy.next_urgent(), desc="Jump to the window that wants attention"),
     Key([mod], "a", lazy.screen.toggle_group(), desc="Back to the previous workspace"),
-    Key([mod], "v", lazy.spawn("xfce4-clipman-history"), desc="Clipboard history"),
+    Key([mod], "v", lazy.spawn(clipboard_history), desc="Clipboard history"),
     Key([mod], "F1", lazy.function(show_keys), desc="Show this list of keys"),
 
-    Key([mod], "Print", lazy.spawn("xfce4-screenshooter"), desc="Screenshot dialog"),
-    Key([], "Print", lazy.spawn("xfce4-screenshooter -r"), desc="Screenshot a region"),
+    Key([mod], "Print", lazy.spawn(screenshot), desc="Screenshot dialog" if not WAYLAND else "Screenshot the screen"),
+    Key([], "Print", lazy.spawn(screenshot_region), desc="Screenshot a region"),
 ]
+
+if WAYLAND:
+    # Wayland has no setxkbmap. The layout widget switches layouts itself.
+    keys += [
+        Key(["control"], "Shift_R", lazy.function(lambda q: q.widgets_map["layout"].cycle(1)),
+            desc="Next keyboard layout"),
+        Key(["shift"], "Control_R", lazy.function(lambda q: q.widgets_map["layout"].cycle(1)),
+            desc="Next keyboard layout"),
+    ]
+    # Wayland matches a binding against the active layout, so letter keys need
+    # their Cyrillic twins to keep working in the Russian and Ukrainian layouts.
+    cyrillic = {
+        "q": "shorti", "w": "tse", "e": "u", "r": "ka", "t": "ie", "y": "en", "u": "ghe",
+        "i": "sha", "o": "shcha", "p": "ze", "a": "ef", "s": "yeru", "d": "ve", "f": "a",
+        "g": "pe", "h": "er", "j": "o", "k": "el", "l": "de", "z": "ya", "x": "che",
+        "c": "es", "v": "em", "b": "i", "n": "te", "m": "softsign",
+    }
+    for key in list(keys):
+        if key.key in cyrillic:
+            twins = ["Cyrillic_" + cyrillic[key.key]] + (["Ukrainian_i"] if key.key == "s" else [])
+            keys += [Key(key.modifiers, twin, *key.commands, desc=key.desc) for twin in twins]
 
 
 group_labels = [
@@ -359,6 +404,36 @@ class Language(widget.TextBox):
         super().finalize()
 
 
+class WaylandLanguage(widget.TextBox):
+    """Show the keyboard layout on Wayland and switch it, since nothing else can there."""
+    layouts = ["us", "ru", "ua"]
+    optional = "pl"  # middle click adds or removes it, so daily cycling stays short
+    index = 0
+
+    def __init__(self):
+        super().__init__(text="us", name="layout", font="Noto Sans Bold",
+                         fontsize=14, foreground=colors["normal"]["red"])
+        self.layouts = list(self.layouts)
+        self.add_callbacks({"Button1": lambda: self.cycle(1),
+                            "Button2": self.toggle_optional,
+                            "Button3": lambda: self.cycle(-1)})
+
+    def timer_setup(self):
+        self.cycle(0)
+
+    def cycle(self, step):
+        self.index = (self.index + step) % len(self.layouts)
+        self.qtile.core.set_keymap(self.layouts[self.index])
+        self.update(self.layouts[self.index])
+
+    def toggle_optional(self):
+        if self.optional in self.layouts:
+            self.layouts.remove(self.optional)
+        else:
+            self.layouts.append(self.optional)
+        self.cycle(0)
+
+
 class ScreenCapture(BackgroundPoll):
     """X11 has no universal capture event. Combine app and PipeWire signals."""
     monitor = None
@@ -480,7 +555,7 @@ class AudioDevice(widget.TextBox):
 
     def open_mixer(self):
         for win in self.qtile.windows_map.values():
-            if getattr(win, "group", None) and "pavucontrol" in (win.get_wm_class() or ()):
+            if getattr(win, "group", None) and is_mixer(win):
                 # A second click closes the mixer.
                 self.mixer_until = 0
                 win.kill()
@@ -494,11 +569,14 @@ class AudioDevice(widget.TextBox):
         if win.group != screen.group:
             win.togroup(screen.group.name)
         win.minimized = False
+        win.fullscreen = False
         win.floating = True
         width, height = min(730, screen.width - 16), min(530, screen.dheight - 16)
         x = self.bar.x + self.offsetx + self.width // 2 - width // 2
         x = max(screen.x + 8, min(x, screen.x + screen.width - width - 8))
-        win.tweak_float(x=x, y=screen.dy + 4, w=width, h=height)
+        # tweak_float is X11-only. These commands place a floating window on both backends.
+        win.set_size_floating(width, height)
+        win.set_position_floating(x, screen.dy + 4)
         win.bring_to_front()
         screen.group.focus(win, warp=False)
 
@@ -675,6 +753,30 @@ class AudioDevice(widget.TextBox):
         except (OSError, ValueError, IndexError, subprocess.SubprocessError):
             return ""
 
+    def battery_ready(self, path):
+        try:
+            subprocess.check_output(
+                ["busctl", "--system", "get-property", "org.bluez", path,
+                 "org.bluez.Battery1", "Percentage"],
+                stderr=subprocess.DEVNULL, timeout=3)
+            return True
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    async def reconnect_device(self, path):
+        # A plain HFP profile connect can leave Battery1 missing after a bad reconnect.
+        # Dropping the link and connecting again brought the reading back.
+        for method in ("Disconnect", "Connect"):
+            proc = await asyncio.create_subprocess_exec(
+                "busctl", "--system", "--timeout=20s", "call", "org.bluez", path,
+                "org.bluez.Device1", method,
+                stdout=subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            _, error = await proc.communicate()
+            if proc.returncode:
+                logger.warning("ACCENTUM %s: %s", method,
+                               error.decode(errors="replace").strip())
+            await asyncio.sleep(2)
+
     # ACCENTUM reports charge over HFP, even when playback uses A2DP.
     accentum = "dev_" + ACCENTUM
     battery_retry = None
@@ -694,8 +796,8 @@ class AudioDevice(widget.TextBox):
             for card in cards:
                 if card["properties"].get("api.bluez5.path") != path:
                     continue
-                if (card["active_profile"].startswith("a2dp-sink") and
-                        not any(p.startswith("headset-head-unit") for p in card["profiles"])):
+                # The headset profile can stay listed while BlueZ has dropped Battery1.
+                if card["active_profile"].startswith("a2dp-sink"):
                     return path
         return None
 
@@ -722,6 +824,9 @@ class AudioDevice(widget.TextBox):
                         logger.warning("ACCENTUM profile attempt %d: %s", attempt,
                                        error.decode(errors="replace").strip())
                     await asyncio.sleep(2)
+                    # HFP reconnect is not enough when BlueZ kept the old battery path.
+                    if not await asyncio.to_thread(self.battery_ready, path):
+                        await self.reconnect_device(path)
                 await self.refresh()
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):
                 logger.exception("Could not check ACCENTUM battery")
@@ -1093,14 +1198,32 @@ class NightLight(BackgroundPoll):
         warm = min(1, since / self.ramp, (length - since) / self.ramp)
         return round((self.day - (self.day - self.night) * warm) / 100) * 100
 
+    process = None
+
     def apply(self, temperature):
-        command = ["redshift", "-x"] if temperature == self.day else ["redshift", "-P", "-O", str(temperature)]
-        subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not WAYLAND:
+            command = ["redshift", "-x"] if temperature == self.day else ["redshift", "-P", "-O", str(temperature)]
+            subprocess.run(command, **quiet)
+            return
+        # On Wayland the colour lasts only while the program that set it keeps running.
+        if self.process:
+            self.process.terminate()
+            self.process.wait()
+            self.process = None
+        if temperature != self.day:
+            self.process = subprocess.Popen(["gammastep", "-O", str(temperature)], **quiet)
+
+    def finalize(self):
+        if self.process:
+            self.process.terminate()
+            self.process = None
+        super().finalize()
 
     async def apoll(self):
         temperature = self.target()
-        # Repeat a warm setting every minute, because a monitor change resets it.
-        if temperature != self.applied or temperature != self.day:
+        # On X11 repeat a warm setting every minute, because a monitor change resets it.
+        if temperature != self.applied or (temperature != self.day and not WAYLAND):
             await asyncio.to_thread(self.apply, temperature)
             self.applied = temperature
         if not self.enabled:
@@ -1136,7 +1259,31 @@ class IdleLock(BackgroundPoll):
         self.presenting = None
         self.add_callbacks({"Button1": self.toggle})
 
+    # Wayland has no power manager here, so the widget also runs the later steps.
+    screen_off_minutes, suspend_minutes = 30, 45
+    idle_start = None  # Wayland: set by the idle timer one minute into a quiet spell
+    screen_off = suspended = False
+
+    @classmethod
+    def went_idle(cls):
+        cls.idle_start = time.monotonic() - 60
+
+    @classmethod
+    def woke(cls):
+        cls.idle_start = None
+        idle = qtile.widgets_map.get("idle_lock")
+        if idle and idle.screen_off:
+            idle.outputs("--on")
+        if idle:
+            idle.screen_off = idle.suspended = False
+
+    @staticmethod
+    def outputs(switch):
+        subprocess.Popen(["wlopm", switch, "*"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def idle_seconds(self):
+        if WAYLAND:
+            return time.monotonic() - self.idle_start if self.idle_start else 0
         conn = self.qtile.core.conn
         info = conn.conn(xcffib.screensaver.key).QueryInfo(conn.default_screen.root.wid).reply()
         return info.ms_since_user_input / 1000
@@ -1152,27 +1299,39 @@ class IdleLock(BackgroundPoll):
 
     def present(self, on):
         """Presentation mode stops the power manager from blanking the screen and sleeping."""
-        if on != self.presenting:
+        if on != self.presenting and not WAYLAND and not TESTING:
             subprocess.run(self.presentation + ["-n", "-t", "bool", "-s", str(on).lower()],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.presenting = on
 
     async def apoll(self):
         busy = self.fullscreen() or await asyncio.to_thread(self.in_use)
+        # Wayland apps ask the compositor directly to stay awake, for example during video.
+        busy = busy or (WAYLAND and self.qtile.core.inhibited)
         await asyncio.to_thread(self.present, busy or not self.enabled)
-        if self.idle_seconds() < self.minutes * 60:
+        idle = self.idle_seconds()
+        if idle < self.minutes * 60:
             self.locked = False
         elif self.enabled and not self.locked and not busy:
             self.locked = True
             self.lock()
+        if WAYLAND and self.enabled and not busy and not TESTING:
+            if idle >= self.screen_off_minutes * 60 and not self.screen_off:
+                self.screen_off = True
+                self.outputs("--off")
+            if idle >= self.suspend_minutes * 60 and not self.suspended:
+                self.suspended = True
+                self.lock()
+                subprocess.Popen(["systemctl", "suspend"])
         if self.enabled:
             return f'<span foreground="{colors["normal"]["blue"]}">\uf070</span>'
         return f'<span foreground="{colors["normal"]["yellow"]}">\uf06e</span>'
 
     @staticmethod
     def lock():
-        subprocess.Popen(["light-locker-command", "--lock"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not TESTING:
+            subprocess.Popen([scripts_path + "lock.sh"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def toggle(self):
         self.enabled = not self.enabled
@@ -1181,6 +1340,11 @@ class IdleLock(BackgroundPoll):
         else:
             self.awake_flag.touch()
         self.force_update()
+
+
+if WAYLAND:
+    idle_timers = [IdleTimer(60, action=IdleLock.went_idle, resume=IdleLock.woke,
+                             respect_inhibitor=False)]
 
 
 def bar_menu(action):
@@ -1225,12 +1389,13 @@ def init_widgets(right=True):
         widget.Sep(linewidth=1, padding=15),
         AudioDevice("source", "\uf130"),
         widget.Sep(linewidth=1, padding=15),
-        Language(),
+        WaylandLanguage() if WAYLAND else Language(),
         NordLayer(),
-        Compositor(),
+        # Picom and the old-style tray exist only on X11.
+        *([] if WAYLAND else [Compositor()]),
         NightLight(),
         IdleLock(),
-        widget.Systray(),
+        widget.StatusNotifier() if WAYLAND else widget.Systray(),
         widget.Sep(linewidth=1, padding=15),
         widget.TextBox(name="power", text="⏻", padding=5, fontsize=16,
                        mouse_callbacks=bar_menu("power"), foreground=colors["normal"]["red"]),
@@ -1241,10 +1406,24 @@ def init_widgets(right=True):
     else:
         return base_widgets
 
+def wallpapers():
+    """On Wayland Qtile draws the wallpapers that nitrogen sets on X11."""
+    if not WAYLAND:
+        return [{}, {}]
+    try:
+        saved = (Path.home() / ".config/nitrogen/bg-saved.cfg").read_text()
+    except OSError:
+        saved = ""
+    files = dict(re.findall(r"\[xin_(\d)\]\s*file=(.+)", saved))
+    return [{"wallpaper": files[n], "wallpaper_mode": "fill"} if n in files else {} for n in "01"]
+
+
 screens = [
     # margin=[top,right,bottom,left]
-    Screen(top=bar.Bar(widgets=init_widgets(), size=26, opacity=0.8, margin=[3,8,3,5])),
-    Screen(top=bar.Bar(widgets=init_widgets(right=False), size=26, opacity=0.8, margin=[3,8,3,5])),
+    Screen(top=bar.Bar(widgets=init_widgets(), size=26, opacity=0.8, margin=[3,8,3,5]),
+           **wallpapers()[0]),
+    Screen(top=bar.Bar(widgets=init_widgets(right=False), size=26, opacity=0.8, margin=[3,8,3,5]),
+           **wallpapers()[1]),
 ]
 
 # Drag floating layouts.
@@ -1254,12 +1433,25 @@ mouse = [
     Click([mod], "Button2", lazy.window.bring_to_front()),
 ]
 
+def is_mixer(win):
+    # X11 reports class "pavucontrol". Wayland reports app id "org.pulseaudio.pavucontrol".
+    return any("pavucontrol" in (name or "").lower() for name in (win.get_wm_class() or ()))
+
+
+@hook.subscribe.client_new
+def float_audio_mixer(client):
+    # Float before the window is added to the group, so the tiled layout never
+    # makes room for it. client_managed runs after that layout pass.
+    sink = qtile.widgets_map.get("audio_sink")
+    if sink and is_mixer(client) and time.monotonic() < sink.mixer_until:
+        client.floating = True
+
+
 @hook.subscribe.client_managed
 def place_audio_mixer(client):
     sink = qtile.widgets_map.get("audio_sink")
-    if (sink and "pavucontrol" in (client.get_wm_class() or ()) and
-            time.monotonic() < sink.mixer_until):
-        qtile.call_soon(sink.position_mixer, client)
+    if sink and is_mixer(client) and time.monotonic() < sink.mixer_until:
+        sink.position_mixer(client)
 
 
 @hook.subscribe.float_change
@@ -1272,7 +1464,7 @@ def refresh_fullscreen_markers():
 @hook.subscribe.shutdown
 def restore_fallbacks():
     sink = qtile.widgets_map.get("audio_sink")
-    if sink and sink.headphones.state:
+    if sink and sink.headphones.state and not TESTING:
         sink.headphones.release({d["name"]: d for d in items("sinks")})
 
 
@@ -1308,12 +1500,21 @@ async def start_profile():
 @hook.subscribe.startup_once
 def startup_once():
     global fresh_login
+    if TESTING:
+        return
     fresh_login = True
-    subprocess.call([scripts_path + "autostart.sh"])
+    subprocess.call([scripts_path + "autostart.sh", SESSION])
 
 @hook.subscribe.startup_complete
 def startup_complete():
-    subprocess.call([scripts_path + "xrandr_setup.sh", "-m"])
+    if TESTING:
+        return
+    if WAYLAND:
+        # This hook runs before the Wayland event loop starts. Waiting here for
+        # wlr-randr would freeze Qtile, because only the loop can answer it.
+        subprocess.Popen([scripts_path + "xrandr_setup.sh", "-m", SESSION])
+    else:
+        subprocess.call([scripts_path + "xrandr_setup.sh", "-m", SESSION])
     if fresh_login:
         create_task(start_profile())
 
@@ -1324,22 +1525,14 @@ def startup_complete():
 
 @hook.subscribe.client_new
 def client_new(client):
-    info = client.info()
-    # send_notification("qtile", f"{info}")
-    if 'zen' in info['wm_class']:
-        client.togroup("1")
-    elif 'emacs' in info['wm_class']:
-        client.togroup("2")
-    elif 'work-session' in info['wm_class']:
-        client.togroup("4")
-    elif 'steam' in info['wm_class']:
-        client.togroup("6")
-    elif 'slack' in info['wm_class']:
-        client.togroup("8")
-    elif 'discord' in info['wm_class']:
-        client.togroup("9")
-    elif 'Telegram' in info['wm_class']:
-        client.togroup("0")
+    # Native Wayland windows report an app id where X11 windows report a class.
+    homes = {"zen": "1", "zen-browser": "1", "emacs": "2", "work-session": "4", "steam": "6",
+             "slack": "8", "Slack": "8", "discord": "9", "Telegram": "0",
+             "org.telegram.desktop": "0"}
+    for name in client.get_wm_class() or ():
+        if name in homes:
+            client.togroup(homes[name])
+            break
 
 dgroups_key_binder = None
 dgroups_app_rules = []  # type: list
@@ -1371,8 +1564,11 @@ floating_layout = layout.Floating(
         Match(wm_class="shutter"),
         Match(wm_type="_KDE_NET_WM_WINDOW_TYPE_OVERRIDE"),
         Match(wm_class="xfce4-clipman-history"),
+        # Qtile Match uses re.match, so the pattern has to cover the Wayland app id
+        # org.pulseaudio.pavucontrol as well as the X11 class pavucontrol.
+        Match(wm_class=re.compile(r".*pavucontrol", re.IGNORECASE)),
         Match(wm_class="steam", title=re.compile(r"^(?!Steam$).+")),  # every Steam window but the main one
-        Match(wm_class="TelegramDesktop", title="Media viewer"),
+        Match(wm_class=re.compile(r"^(TelegramDesktop|org\.telegram\.desktop)$"), title="Media viewer"),
         Match(title=re.compile(r"^Picture.in.[Pp]icture$")),
     ],
     border_width=0,
