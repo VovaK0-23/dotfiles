@@ -30,6 +30,7 @@ import xcffib
 import xcffib.screensaver
 import xcffib.xkb as xkb
 import os
+import re
 import subprocess
 import time
 
@@ -60,6 +61,23 @@ def output_volume(qtile, step):
         create_task(sink.mute() if step is None else sink.adjust_volume(step))
 
 
+def show_keys(qtile):
+    """List the key bindings in rofi."""
+    names = {"mod4": "Super", "shift": "Shift", "control": "Ctrl", "mod1": "Alt"}
+    rows = [(" + ".join([names.get(m, m) for m in k.modifiers] + [k.key]), k.desc)
+            for k in keys if not k.key.isdigit()]
+    rows += [("Super + 1…0", "Switch to workspace"),
+             ("Super + Shift + 1…0", "Move window to workspace and follow it")]
+    width = max(len(combo) for combo, _ in rows)
+    text = "\n".join(f"{combo:<{width}}   {desc}" for combo, desc in rows)
+    # A fixed-width font keeps the two columns aligned.
+    style = 'window {width: 760px;} listview {lines: 18;} element-text {font: "Source Code Pro 11";}'
+    menu = subprocess.Popen(["rofi", "-dmenu", "-i", "-p", "Keys", "-theme-str", style],
+                            stdin=subprocess.PIPE, text=True)
+    menu.stdin.write(text)
+    menu.stdin.close()
+
+
 keys = [
     # A list of available commands that can be bound to keys can be found
     # at https://docs.qtile.org/en/latest/manual/config/lazy.html
@@ -68,7 +86,7 @@ keys = [
     Key([mod], "l", lazy.layout.right(), desc="Move focus to right"),
     Key([mod], "j", lazy.layout.down(), desc="Move focus down"),
     Key([mod], "k", lazy.layout.up(), desc="Move focus up"),
-    Key([mod], "Tab", lazy.next_screen()),
+    Key([mod], "Tab", lazy.next_screen(), desc="Focus the other monitor"),
     Key([mod, "shift"], "Tab", lazy.layout.next(), desc="Move window focus to other window"),
     # Move windows between left/right columns or move up/down in current stack.
     # Moving out of range in Columns layout will create new column.
@@ -91,32 +109,36 @@ keys = [
     Key([mod], "n", lazy.window.toggle_floating(), desc="Toggle floating on the focused window"),
     # Spawn
     Key([mod], "Return", lazy.spawn(terminal), desc="Launch terminal"),
-    Key([mod], "w", lazy.spawn("rofi -show window")),
-    Key([mod], "e", lazy.spawn("emacsclient -c")),
-    Key([mod], "p", lazy.spawn("pamac-manager")),
-    Key([mod], "d", lazy.spawn('rofi -show combi')),
-    Key([mod], "f", lazy.spawn("thunar")),
-    Key([mod], "b", lazy.spawn("zen-browser")),
-    Key([mod, "shift"], 'v', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -v")),
-    Key([mod, "shift"], 'b', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -h")),
-    Key([mod, "shift"], 'm', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -m")),
+    Key([mod], "w", lazy.spawn("rofi -show window"), desc="Window switcher"),
+    Key([mod], "e", lazy.spawn("emacsclient -c"), desc="Emacs"),
+    Key([mod], "p", lazy.spawn("pamac-manager"), desc="Package manager"),
+    Key([mod], "d", lazy.spawn('rofi -show combi'), desc="App launcher"),
+    Key([mod], "f", lazy.spawn("thunar"), desc="File manager"),
+    Key([mod], "b", lazy.spawn("zen-browser"), desc="Browser"),
+    Key([mod, "shift"], 'v', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -v"), desc="Monitors: vertical layout"),
+    Key([mod, "shift"], 'b', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -h"), desc="Monitors: horizontal layout"),
+    Key([mod, "shift"], 'm', lazy.spawn("bash " + scripts_path + "xrandr_setup.sh -m"), desc="Monitors: main only"),
 
     # Use the bar widget's volume logic. amixer steps drift the stereo channels apart.
-    Key([], "XF86AudioRaiseVolume", lazy.function(lambda q: output_volume(q, 5))),
-    Key([], "XF86AudioLowerVolume", lazy.function(lambda q: output_volume(q, -5))),
-    Key([], "XF86AudioMute", lazy.function(lambda q: output_volume(q, None))),
+    Key([], "XF86AudioRaiseVolume", lazy.function(lambda q: output_volume(q, 5)), desc="Volume up"),
+    Key([], "XF86AudioLowerVolume", lazy.function(lambda q: output_volume(q, -5)), desc="Volume down"),
+    Key([], "XF86AudioMute", lazy.function(lambda q: output_volume(q, None)), desc="Mute output"),
 
-    Key([], "XF86AudioPlay", lazy.spawn("playerctl play-pause")),
-    Key([], "XF86AudioPause", lazy.spawn("playerctl play-pause")),
-    Key([], "XF86AudioStop", lazy.spawn("playerctl stop")),
-    Key([], "XF86AudioNext", lazy.spawn("playerctl next")),
-    Key([], "XF86AudioPrev", lazy.spawn("playerctl previous")),
+    Key([], "XF86AudioPlay", lazy.spawn("playerctl play-pause"), desc="Play or pause"),
+    Key([], "XF86AudioPause", lazy.spawn("playerctl play-pause"), desc="Play or pause"),
+    Key([], "XF86AudioStop", lazy.spawn("playerctl stop"), desc="Stop playback"),
+    Key([], "XF86AudioNext", lazy.spawn("playerctl next"), desc="Next track"),
+    Key([], "XF86AudioPrev", lazy.spawn("playerctl previous"), desc="Previous track"),
 
     Key([mod], "grave", lazy.group["scratchpad"].dropdown_toggle("term"), desc="Drop-down terminal"),
     Key([mod], "Escape", lazy.spawn("light-locker-command --lock"), desc="Lock the screen"),
+    Key([mod], "u", lazy.next_urgent(), desc="Jump to the window that wants attention"),
+    Key([mod], "a", lazy.screen.toggle_group(), desc="Back to the previous workspace"),
+    Key([mod], "v", lazy.spawn("xfce4-clipman-history"), desc="Clipboard history"),
+    Key([mod], "F1", lazy.function(show_keys), desc="Show this list of keys"),
 
-    Key([mod], "Print", lazy.spawn("xfce4-screenshooter")),
-    Key([], "Print", lazy.spawn("xfce4-screenshooter -r")),
+    Key([mod], "Print", lazy.spawn("xfce4-screenshooter"), desc="Screenshot dialog"),
+    Key([], "Print", lazy.spawn("xfce4-screenshooter -r"), desc="Screenshot a region"),
 ]
 
 
@@ -1347,7 +1369,11 @@ floating_layout = layout.Floating(
         Match(wm_class="Arandr"),
         Match(wm_class="feh"),
         Match(wm_class="shutter"),
-        Match(wm_type="_KDE_NET_WM_WINDOW_TYPE_OVERRIDE")
+        Match(wm_type="_KDE_NET_WM_WINDOW_TYPE_OVERRIDE"),
+        Match(wm_class="xfce4-clipman-history"),
+        Match(wm_class="steam", title=re.compile(r"^(?!Steam$).+")),  # every Steam window but the main one
+        Match(wm_class="TelegramDesktop", title="Media viewer"),
+        Match(title=re.compile(r"^Picture.in.[Pp]icture$")),
     ],
     border_width=0,
 )
