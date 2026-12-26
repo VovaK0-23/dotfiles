@@ -134,3 +134,6 @@ export PATH="$HOME/.local/share/sonarqube-cli/bin:$PATH"
 
 # Make user-installed Git tools available to interactive shells.
 export PATH="$HOME/.local/bin:$PATH"
+
+# Claude Code: second account with its own config dir (plain `claude` stays on ~/.claude)
+alias claude-personal='CLAUDE_CONFIG_DIR="$HOME/.claude-personal" claude'
