@@ -1289,12 +1289,12 @@ class NightLight(BackgroundPoll):
 class IdleLock(BackgroundPoll):
     """Lock the screen after a quiet spell. Click to keep the machine awake instead.
 
-    A closed eye locks after the quiet spell and lets the power manager blank the screen
-    and sleep. An open eye stops all of that. Playing audio, a microphone in use and a
+    A closed eye lets the power manager turn the screen off first, then locks, and then
+    the power manager suspends. An open eye stops all of that. Playing audio, a microphone in use and a
     fullscreen window hold it off in the same way while they last.
     """
 
-    minutes = 15
+    minutes = 30  # after the screen turns off at 15, before the suspend at 45
     # The open eye lasts until logout. It survives a config reload.
     awake_flag = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "qtile-awake"
     presentation = ["xfconf-query", "-c", "xfce4-power-manager",
@@ -1308,8 +1308,8 @@ class IdleLock(BackgroundPoll):
         self.presenting = None
         self.add_callbacks({"Button1": self.toggle})
 
-    # Wayland has no power manager here, so the widget also runs the later steps.
-    screen_off_minutes, suspend_minutes = 30, 45
+    # Wayland has no power manager here, so the widget also runs the other steps.
+    screen_off_minutes, suspend_minutes = 15, 45
     idle_start = None  # Wayland: set by the idle timer one minute into a quiet spell
     screen_off = suspended = False
 
