@@ -1,22 +1,13 @@
-"""Desktop indicators and audio routing for the Qtile X11 session."""
+"""Desktop indicators for the Qtile bar."""
 import asyncio
 import json
 import math
-import os
-from pathlib import Path
 import subprocess
 import time
 
 import psutil  # type: ignore[import-untyped]
 from libqtile.widget.groupbox import GroupBox
 from libqtile.utils import create_task
-from libqtile.log_utils import logger
-
-try:
-    # The headset address lives in an untracked private.py next to this file.
-    from private import ACCENTUM
-except ImportError:
-    ACCENTUM = ""
 
 
 def pactl(*args):
@@ -27,112 +18,6 @@ def pactl(*args):
 
 def items(kind):
     return json.loads(pactl("list", kind))
-
-
-def pause_players():
-    # Pause only players that are currently playing. Never toggle or auto-resume.
-    def bus(*args):
-        return subprocess.check_output(["busctl", "--user", "--timeout=2s", *args],
-                                       stderr=subprocess.DEVNULL, text=True, timeout=3)
-    path = "/org/mpris/MediaPlayer2"
-    iface = "org.mpris.MediaPlayer2.Player"
-    try:
-        players = bus("list", "--no-legend", "--no-pager").splitlines()
-    except (OSError, subprocess.SubprocessError):
-        return
-    for line in players:
-        if line.startswith("org.mpris.MediaPlayer2."):
-            name = line.split()[0]
-            try:
-                if '"Playing"' in bus("get-property", name, path, iface, "PlaybackStatus"):
-                    bus("call", name, path, iface, "Pause")
-            except (OSError, subprocess.SubprocessError):
-                continue
-
-
-class Headphones:
-    """Pre-mute idle fallbacks so a device removal cannot send them a loud first frame."""
-    prefix = f"bluez_output.{ACCENTUM}."
-    state_file = Path(os.environ.get("XDG_RUNTIME_DIR", "/run/user/" + str(os.getuid()))) / "qtile-acc.json"
-
-    def __init__(self):
-        self.lock = asyncio.Lock()
-        try:
-            self.state = json.loads(self.state_file.read_text())
-        except (OSError, ValueError):
-            self.state = {}
-        self.last = self.state.copy()
-
-    def save(self):
-        if self.state != self.last:
-            tmp = self.state_file.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.state))
-            tmp.replace(self.state_file)
-            self.last = json.loads(json.dumps(self.state))
-
-    def release(self, devices):
-        for name in self.state.get("guarded", []):
-            if name in devices and devices[name]["mute"]:
-                pactl("set-sink-mute", name, "0")
-        self.state = {}
-        self.save()
-
-    def update(self, selection=None):
-        devices = {d["name"]: d for d in items("sinks")}
-        if selection:
-            pactl("set-default-sink", selection)
-            if not selection.startswith(self.prefix):
-                self.release(devices)
-                return
-        default = pactl("get-default-sink")
-        if not devices:
-            return
-        headset = next((name for name in devices if name.startswith(self.prefix)), None)
-        state = self.state
-        if not headset and "volume" in state and not state.get("disconnected"):
-            state["disconnected"] = True
-            state["fallback"] = default
-            self.save()
-            pause_players()
-        if state.get("disconnected"):
-            # Explicitly choosing/unmuting a fallback takes priority over auto-return.
-            if default in devices and default != headset and (
-                    default != state.get("fallback") or
-                    (default in state.get("guarded", []) and not devices[default]["mute"])):
-                self.release(devices)
-                return
-            if not headset:
-                return
-            dev = devices[headset]
-            levels = state["volume"]
-            if len(levels) == len(dev["volume"]):
-                pactl("set-sink-volume", headset, *map(str, levels))
-            pactl("set-sink-mute", headset, str(int(state["mute"])))
-            if headset != default:
-                pactl("set-default-sink", headset)
-            state.pop("disconnected", None)
-            state.pop("fallback", None)
-            self.save()
-            return
-        if headset and default == headset:
-            state["volume"] = [c["value"] for c in devices[headset]["volume"].values()]
-            state["mute"] = devices[headset]["mute"]
-            guarded = state.setdefault("guarded", [])
-            seen = state.setdefault("seen", [])
-            for name, dev in devices.items():
-                if not name.startswith("alsa_output.") or name in seen:
-                    continue
-                seen.append(name)
-                if dev["state"] != "RUNNING" and not dev["mute"]:
-                    pactl("set-sink-mute", name, "1")
-                    guarded.append(name)
-            self.save()
-        elif headset and state and default in devices:
-            self.release(devices)
-
-    async def sync(self, selection=None):
-        async with self.lock:
-            await asyncio.to_thread(self.update, selection)
 
 
 def stream_properties(stream, clients):

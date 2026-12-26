@@ -36,7 +36,7 @@ import time
 
 from typing import Dict, Union
 from libqtile import bar, layout, widget, hook, qtile
-from desktop_activity import ActivityGroups, Headphones, audio_activity, items
+from desktop_activity import ActivityGroups, audio_activity
 from libqtile.config import Click, Drag, DropDown, Group, IdleTimer, Key, Match, ScratchPad, Screen
 from libqtile.lazy import lazy
 from libqtile.log_utils import logger
@@ -540,7 +540,6 @@ class AudioDevice(widget.TextBox):
         if kind == "source":
             self.add_callbacks({"Button2": self.toggle_meter})
         else:
-            self.headphones = Headphones()
             self.volume_lock = asyncio.Lock()
             self.add_callbacks({
                 "Button4": lambda: create_task(self.adjust_volume(2)),
@@ -913,7 +912,6 @@ class AudioDevice(widget.TextBox):
                     env=dict(os.environ, LC_ALL="C"))
                 sink, source = self, self.qtile.widgets_map["audio_source"]
                 self.update_streams()
-                await self.headphones.sync()
                 await asyncio.gather(sink.refresh(), source.refresh())
                 next_battery = time.monotonic() + 60
                 while True:
@@ -929,8 +927,6 @@ class AudioDevice(widget.TextBox):
                     if b"on source-output " in line or b"on sink-input " in line:
                         self.update_streams()
                         continue
-                    if b"on server " in line or b"on sink " in line:
-                        await self.headphones.sync()
                     if b"on server " in line:
                         await asyncio.gather(sink.refresh(), source.refresh())
                     elif b"on card " in line:
@@ -988,10 +984,8 @@ class AudioDevice(widget.TextBox):
     async def select_device(self):
         try:
             target = await asyncio.to_thread(self.menu)
-            if target and self.kind == "sink":
-                await self.headphones.sync(target)
-            elif target:
-                await asyncio.to_thread(self.pactl, "set-default-source", target)
+            if target:
+                await asyncio.to_thread(self.pactl, f"set-default-{self.kind}", target)
         except (OSError, ValueError, IndexError, subprocess.SubprocessError):
             send_notification("Audio", "Could not switch devices. Check audio settings.")
         finally:
@@ -1526,13 +1520,6 @@ def refresh_fullscreen_markers():
     for screen in qtile.screens:
         if screen.top and screen.top.qtile:
             screen.top.draw()
-
-
-@hook.subscribe.shutdown
-def restore_fallbacks():
-    sink = qtile.widgets_map.get("audio_sink")
-    if sink and sink.headphones.state and not TESTING:
-        sink.headphones.release({d["name"]: d for d in items("sinks")})
 
 
 # Apps to open at login. A menu asks which profile to start. Escape opens nothing.
