@@ -1226,7 +1226,8 @@ class Compositor(BackgroundPoll):
 
 
 class NightLight(BackgroundPoll):
-    """Warm the screen colour from evening to morning. Click to switch it off or back on."""
+    """Warm the screen colour from evening to morning. Click to switch it off or back on.
+    Right click keeps the warm colour on, even during the day."""
 
     day, night = 6500, 4500  # colour temperature in kelvin
     start, end, ramp = 20 * 60, 7 * 60, 60  # minutes after midnight, and minutes to fade
@@ -1235,14 +1236,19 @@ class NightLight(BackgroundPoll):
         super().__init__(name="night_light", font="SauceCodePro Nerd Font", fontsize=15,
                          padding=6, markup=True, update_interval=60)
         self.enabled = True
+        self.forced = False
         self.applied = None
-        self.add_callbacks({"Button1": self.toggle})
+        self.add_callbacks({"Button1": self.toggle, "Button3": self.force})
 
     def target(self, now=None):
         now = now or time.localtime()
         since = (now.tm_hour * 60 + now.tm_min - self.start) % 1440
         length = (self.end - self.start) % 1440
-        if not self.enabled or since >= length:
+        if not self.enabled:
+            return self.day
+        if self.forced:
+            return self.night
+        if since >= length:
             return self.day
         warm = min(1, since / self.ramp, (length - since) / self.ramp)
         return round((self.day - (self.day - self.night) * warm) / 100) * 100
@@ -1283,6 +1289,15 @@ class NightLight(BackgroundPoll):
 
     def toggle(self):
         self.enabled = not self.enabled
+        if not self.enabled:
+            self.forced = False
+        self.force_update()
+
+    def force(self):
+        # Right click holds the night colour until the next right click or a left click off.
+        self.forced = not self.forced
+        if self.forced:
+            self.enabled = True
         self.force_update()
 
 
